@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0F1923">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Tryfer Review</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- HOME -->
+<section id="home" class="screen">
+  <header class="bar home-bar">
+    <div class="brand">
+      <svg class="brand-t" viewBox="0 0 130 130" aria-hidden="true"><rect x="13" y="9" width="99" height="18" rx="1.4"/><rect x="27" y="27" width="18" height="99" rx="1.4"/></svg>
+      <div>
+        <div class="kicker">Tryfer Industries</div>
+        <h1>Review.</h1>
+      </div>
+    </div>
+    <div class="bar-actions">
+      <span id="net" class="net"></span>
+      <button id="newnote" class="btn btn-send" type="button">New note</button>
+      <button id="today" class="btn btn-ghost" type="button">Today</button>
+      <button id="refresh" class="btn btn-ghost" type="button">Refresh</button>
+    </div>
+  </header>
+  <button id="install" class="btn install-strip" type="button" hidden>Add Tryfer Review to the home screen</button>
+  <div id="status" class="status" hidden></div>
+  <main id="list" class="list"></main>
+
+  <!-- new note: blank lined paper for a show or a meeting -->
+  <div id="papersheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">New note</span></div>
+      <input id="paper-head" class="paper-head" type="text" maxlength="80" placeholder="Heading - e.g. Production meeting" autocomplete="off">
+      <div class="paper-for-label">For</div>
+      <div id="paper-for" class="paper-for"></div>
+      <div class="send-actions">
+        <button id="paper-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="paper-go" class="btn btn-send" type="button">Start writing</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- VIEWER -->
+<section id="viewer" class="screen" hidden>
+  <header class="bar view-bar">
+    <button id="back" class="icon-btn" type="button" aria-label="Back to the list">
+      <svg viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></svg>
+    </button>
+    <button id="sheets" class="icon-btn" type="button" aria-label="Sheets and pages">
+      <svg viewBox="0 0 24 24"><rect x="4" y="3" width="7" height="8"/><rect x="13" y="3" width="7" height="8"/><rect x="4" y="13" width="7" height="8"/><rect x="13" y="13" width="7" height="8"/></svg>
+    </button>
+    <div class="doc-title">
+      <div id="doc-show" class="kicker"></div>
+      <div id="doc-name" class="doc-name"></div>
+    </div>
+    <div id="page-ind" class="page-ind">1 / 1</div>
+    <button id="send" class="btn btn-send" type="button">Send notes</button>
+  </header>
+
+  <div class="view-body">
+  <nav id="rail" class="rail" aria-label="Pen tools">
+    <button class="tool on" data-tool="pen" type="button" aria-label="Pen - tap again for colour and width"><span id="pen-swatch" class="pen-swatch"></span><span class="tl">Pen</span></button>
+    <button class="tool" data-tool="hl" type="button" aria-label="Highlighter"><span class="swatch hl" style="--c:#FFE600"></span><span class="tl">Mark</span></button>
+    <button class="tool" data-tool="eraser" type="button" aria-label="Eraser">
+      <svg viewBox="0 0 24 24"><path d="M4 16 13 7l5 5-9 9H5z"/><path d="M9 21h11"/></svg><span class="tl">Erase</span></button>
+    <button class="tool" data-tool="list" type="button" aria-label="Bullets and tick boxes - tap the page with the pen"><span id="list-ico" class="list-ico">&#8226;</span><span id="list-tl" class="tl">Bullet</span></button>
+    <button id="neat" class="tool" type="button" aria-label="Neat lines">
+      <svg viewBox="0 0 24 24"><path d="M3 7h18M3 12h18M3 17h18"/><path d="M6 15.5c1-3 2-3 3 0s2 3 3 0" stroke-width="1.4"/></svg><span class="tl">Neat</span></button>
+    <span class="rail-sep"></span>
+    <button id="undo" class="tool" type="button" aria-label="Undo">
+      <svg viewBox="0 0 24 24"><path d="M9 7H4v5"/><path d="M4 12a8 8 0 1 1 2.5 5.8"/></svg><span class="tl">Undo</span></button>
+    <button id="redo" class="tool" type="button" aria-label="Redo">
+      <svg viewBox="0 0 24 24"><path d="M15 7h5v5"/><path d="M20 12a8 8 0 1 0-2.5 5.8"/></svg><span class="tl">Redo</span></button>
+    <button id="note" class="tool" type="button" aria-label="Typed note for this page">
+      <svg viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4"/><path d="M8 9h8M8 13h5"/></svg><span class="tl">Note</span></button>
+    <button id="finger" class="tool" type="button" aria-label="Finger draws">
+      <svg viewBox="0 0 24 24"><path d="M9 11V5a1.5 1.5 0 0 1 3 0v5"/><path d="M12 10V4a1.5 1.5 0 0 1 3 0v6"/><path d="M15 10V6a1.5 1.5 0 0 1 3 0v8c0 4-3 7-6.5 7S6 19 5 16l-1.5-4a1.5 1.5 0 0 1 2.7-1.2L8 14V8a1.5 1.5 0 0 1 3 0"/></svg><span class="tl">Finger</span></button>
+  </nav>
+
+  <div id="stage" class="stage">
+    <div id="scroller" class="scroller"><div id="pages" class="pages"></div></div>
+    <canvas id="ink" class="ink"></canvas>
+    <div id="loading" class="loading" hidden><div class="spinner"></div><div id="loading-text">Opening</div></div>
+  </div>
+  </div>
+
+  <div id="palette" class="pop" hidden>
+    <div class="pop-row">
+      <button class="pop-b" data-color="black" type="button" aria-label="Black"><span class="swatch" style="--c:#111"></span><span>Black</span></button>
+      <button class="pop-b" data-color="red" type="button" aria-label="Red"><span class="swatch" style="--c:#D62B2B"></span><span>Red</span></button>
+      <button class="pop-b" data-color="teal" type="button" aria-label="Teal"><span class="swatch" style="--c:#2E7D92"></span><span>Teal</span></button>
+    </div>
+    <div class="pop-row">
+      <button class="pop-b" data-w="0" type="button" aria-label="Fine"><span class="wline" style="--h:2px"></span><span>Fine</span></button>
+      <button class="pop-b" data-w="1" type="button" aria-label="Medium"><span class="wline" style="--h:4px"></span><span>Medium</span></button>
+      <button class="pop-b" data-w="2" type="button" aria-label="Bold"><span class="wline" style="--h:8px"></span><span>Bold</span></button>
+    </div>
+  </div>
+  <div id="listpop" class="pop" hidden>
+    <div class="pop-row">
+      <button class="pop-b" data-list="bullet" type="button"><span class="list-ico">&#8226;</span><span>Bullets</span></button>
+      <button class="pop-b" data-list="check" type="button"><span class="list-ico">&#9744;</span><span>Tick boxes</span></button>
+    </div>
+    <div class="pop-hint">Tap the page with the pen to drop one. Tap a tick box to tick it.</div>
+  </div>
+
+  <!-- sheets drawer -->
+  <aside id="drawer" class="drawer" hidden>
+    <div class="drawer-head">
+      <div class="tabs">
+        <button class="tab on" data-tab="pages" type="button">Pages</button>
+        <button class="tab" data-tab="marks" type="button">Bookmarks</button>
+      </div>
+      <button id="drawer-close" class="icon-btn" type="button" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div id="thumbs" class="thumbs"></div>
+    <div id="outline" class="outline" hidden></div>
+  </aside>
+
+  <!-- note sheet -->
+  <div id="notesheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">Typed note</span><span id="note-page" class="sheet-title"></span>
+        <button id="note-done" class="btn btn-ghost" type="button">Done</button></div>
+      <div class="note-tools">
+        <button id="note-bullet" class="btn btn-ghost" type="button">&#8226; Bullet</button>
+        <button id="note-check" class="btn btn-ghost" type="button">&#9744; Tick box</button>
+      </div>
+      <textarea id="note-text" rows="5" placeholder="Type a note for this page, or write it with the pen in the box below. It goes with the PDF when you press Send notes."></textarea>
+      <div class="hw-wrap">
+        <canvas id="hw" class="hw"></canvas>
+        <div class="hw-bar"><span id="hw-state" class="hw-state"></span>
+          <button id="hw-clear" class="btn btn-ghost" type="button">Clear</button>
+          <button id="hw-go" class="btn btn-send" type="button">To text</button></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- send sheet -->
+  <div id="sendsheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">Send notes</span></div>
+      <p id="send-summary" class="send-summary"></p>
+      <div class="send-actions">
+        <button id="send-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="send-go" class="btn btn-send" type="button">Send</button>
+      </div>
+      <div id="send-progress" class="send-progress" hidden></div>
+    </div>
+  </div>
+</section>
+
+<!-- IDLE: the desk calendar -->
+<section id="idle" class="idle" hidden>
+  <header class="idle-head">
+    <div><div id="idle-time" class="idle-time"></div><div id="idle-date" class="idle-date"></div></div>
+    <svg class="brand-t" viewBox="0 0 130 130" aria-hidden="true"><rect x="13" y="9" width="99" height="18" rx="1.4"/><rect x="27" y="27" width="18" height="99" rx="1.4"/></svg>
+  </header>
+  <div class="idle-body">
+    <div id="idle-cal" class="idle-cal"></div>
+    <aside id="idle-files" class="idle-files"></aside>
+  </div>
+  <div class="idle-foot">Tap anywhere to go back</div>
+</section>
+
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
