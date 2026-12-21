@@ -119,6 +119,17 @@ const Drive = {
     await DB.put('kv', 'folders', f);
     return f;
   },
+  async findAll(qs) { // across My Drive and the shared drives
+    return (await this.json('/files?q=' + this.q(qs + ' and trashed=false') + '&corpora=allDrives&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents,driveId)&pageSize=200')).files || [];
+  },
+  async sharedSub(name, parent) { // find or make a folder inside a (shared-drive) folder
+    const have = (await this.findAll(`name='${name.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and '${parent}' in parents`))[0]; if (have) return have.id;
+    return (await (await this.fetch(DRIVE + '/files?supportsAllDrives=true&fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, parents: [parent], mimeType: 'application/vnd.google-apps.folder' }) })).json()).id;
+  },
+  async move(id, from, to) {
+    return this.fetch(DRIVE + '/files/' + id + '?addParents=' + to + '&removeParents=' + from + '&supportsAllDrives=true&fields=id', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  },
   async diaryFolder() { // Tryfer Pad/3 DIARY - his own entries, never shared, never read by EP
     const F = await this.folders(); if (F.diary) return F.diary;
     F.diary = await this.subfolder('3 DIARY', F.root); await DB.put('kv', 'folders', F); return F.diary;
@@ -175,7 +186,7 @@ const Drive = {
     return buf.length === n ? buf : buf.slice(0, n);
   },
   async upload(name, bytes, parent, props, mime = 'application/pdf') {
-    const init = await this.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size', {
+    const init = await this.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': mime, 'X-Upload-Content-Length': String(bytes.byteLength) },
       body: JSON.stringify({ name, parents: [parent], mimeType: mime, appProperties: { from: 'tryfer-review', ...(props || {}) } }),
@@ -228,7 +239,7 @@ function guessShow(name) {
 }
 
 /* ---------------------------------------------------------------- home */
-const H = { items: [], paper: [], old: [], shows: [], tab: ls0('tr.tab', 'shows'), show: ls0('tr.show', ''), openOld: false, showPast: false, epFolders: [], calEvents: [], mirror: new Map(), diary: [], diaryRemote: [], dq: '', dsel: ls0('tr.dsel', 'All') };
+const H = { items: [], paper: [], old: [], shows: [], tab: ls0('tr.tab', 'shows'), show: ls0('tr.show', ''), openOld: false, showPast: false, epFolders: [], calEvents: [], mirror: new Map(), nf: '', diary: [], diaryRemote: [], dq: '', dsel: ls0('tr.dsel', 'All') };
 function ls0(k, d) { try { return localStorage.getItem(k) || d; } catch { return d; } }
 const normN = (s) => ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
 const ymdL = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -282,6 +293,7 @@ function withPaper(drive) {
   H.shows = shows; H.old = old;
   return [...H.paper, ...cur, ...drive.filter((x) => x.special && !x.paper)];
 }
+const isMeet = (p) => !!p.meet || /^meeting notes/i.test(p.heading || '');
 const findItem = (id) => H.items.find((x) => x.id === id) || H.old.find((x) => x.id === id) || H.mirror.get(id) || H.diary.find((x) => x.id === id) || H.diaryRemote.find((x) => x.id === id);
 const fmtDate = (iso) => { if (!iso) return ''; const d = new Date(iso);
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
@@ -363,13 +375,18 @@ async function renderList() {
   html += '<div class="folders">' + vis.map(chip).join('')
     + (past.length ? `<button id="pasttoggle" class="folder pastbtn" type="button"><span class="fname">${H.showPast ? 'Hide past shows' : 'Past shows'}</span><span class="fn">${past.length}</span></button>` : '')
     + (H.showPast ? past.map(chip).join('') : '') + '</div>';
-  const mine = [], oldMine = [], cut = new Date(Date.now() - 2 * 864e5).toISOString(); // his notes: sent more than 2 days ago go under Old (the general page stays)
-  for (const p of H.paper.filter((x) => keyOf(x.show) === S.key)) { const m = (await DB.get('meta', p.id)) || {}; (!p.general && m.sentDone && m.sentDone < cut && inkSent(m) ? oldMine : mine).push(p); }
+  // his own pages for this show, in two folders (Renaldo 21 Dec 2026: "I need notes and meeting notes in each show")
+  const pages = H.paper.filter((x) => keyOf(x.show) === S.key).sort((a, b) => (b.modified || '').localeCompare(a.modified || ''));
+  const meetP = pages.filter(isMeet), noteP = pages.filter((p) => !isMeet(p)), mine = [], oldMine = [];
   const keepOld = [], restOld = []; // an old revision with marks not sent yet stays on the list until they are sent
   for (const it of S.old) { const m = (await DB.get('meta', it.id)) || {}; (m.inkCount && !inkSent(m) ? keepOld : restOld).push(it); }
   const when = [S.date && dshort(S.date), S.end && S.end !== S.date ? dshort(S.end) : ''].filter(Boolean).join(' – ');
   html += `<div class="group-head"><h2>${esc(S.key)}</h2><span class="count">${esc(when || (S.ep ? S.ep.status : ''))}</span></div>
     <div class="shownotes"><button class="planbtn" data-note="meet" type="button">Meeting notes</button><button class="planbtn" data-note="gen" type="button">General notes</button></div>`;
+  for (const [k, label, list] of [['meet', 'Meeting notes', meetP], ['gen', 'Notes', noteP]]) {
+    html += `<button class="mdir nfold ${H.nf === k ? 'on' : ''}" data-nf="${k}" type="button"><span class="fico"></span><span class="fname">${label}</span><span class="fn">${list.length || ''}</span></button>`;
+    if (H.nf === k) { if (!list.length) html += `<div class="ep-none">No ${label.toLowerCase()} for this show yet.</div>`; for (const it of list) html += await itemHtml(it, outbox, cachedIds); }
+  }
   const sentN = S.current.length + keepOld.length;
   if (sentN || mine.length) {
     html += `<div class="sub-head">Sent for review<span>${sentN} ${sentN === 1 ? 'drawing' : 'drawings'}${mine.length ? ` · ${mine.length} ${mine.length === 1 ? 'note' : 'notes'}` : ''}</span></div>`;
@@ -413,7 +430,7 @@ const Mirror = (() => {
     try { files = await list(here.id); }
     catch (e) { if (gen === listGen && $('mirror')) $('mirror').innerHTML = `<div class="empty">${esc(e instanceof NeedSignIn ? 'Google is not connected on this pad' : e.message)}</div>`; return; }
     if (gen !== listGen || !$('mirror')) return;
-    files = files.filter((f) => !/^(\.|~\$|_claude)/i.test(f.name)); // our own working folders stay off his pad
+    files = files.filter((f) => !/^(\.|~\$|_claude|z_deleted$)/i.test(f.name)); // our own working folders stay off his pad
     const dirs = files.filter((f) => kind(f) === 'dir').sort((a, b) => (a.name[0] === '_') - (b.name[0] === '_') || nat(a, b)), docs = files.filter((f) => kind(f) !== 'dir').sort(nat);
     let html = `<div class="crumbs">${path.map((p, i) => `<button class="crumb ${i === path.length - 1 ? 'on' : ''}" data-crumb="${i}" type="button">${esc(i ? p.name : 'Show folder')}</button>`).join('<span class="sep">›</span>')}</div>`;
     for (const d of dirs) html += `<button class="mdir" data-dir="${esc(d.id)}" data-n="${esc(d.name)}" type="button"><span class="fico"></span><span class="fname">${esc(d.name)}</span></button>`;
@@ -456,7 +473,7 @@ async function refresh() {
     const drive = await Drive.listReview(); H.items = withPaper(drive);
     await DB.put('kv', 'list', { items: drive, at: new Date().toISOString() });
     await renderList();
-    flushOutbox();
+    flushOutbox(); flushDeletes();
   } catch (e) {
     if (e instanceof NeedSignIn) { setStatus(needSignInHtml(e)); $('signin').onclick = connectGoogle; }
     else setStatus(esc(e.message));
@@ -465,14 +482,15 @@ async function refresh() {
 
 $('list').addEventListener('click', (e) => {
   if (H.tab === 'shows' && e.target.closest('#pasttoggle')) { H.showPast = !H.showPast; renderList(); return; }
+  const nf = H.tab === 'shows' && e.target.closest('[data-nf]'); if (nf) { H.nf = H.nf === nf.dataset.nf ? '' : nf.dataset.nf; renderList(); return; }
   const f = H.tab === 'shows' && e.target.closest('.folder[data-show]');
-  if (f) { H.show = f.dataset.show; H.openOld = false; localStorage.setItem('tr.show', H.show); renderList(); $('list').scrollTop = 0; return; }
+  if (f) { H.show = f.dataset.show; H.openOld = false; H.nf = ''; localStorage.setItem('tr.show', H.show); renderList(); $('list').scrollTop = 0; return; }
   if (H.tab === 'shows') {
     const d = e.target.closest('.mdir'); if (d) { Mirror.into(d.dataset.dir, d.dataset.n); return; }
     const c = e.target.closest('.crumb'); if (c) { Mirror.up(+c.dataset.crumb); return; }
     const n = e.target.closest('[data-note]');
     if (n) {
-      if (n.dataset.note === 'meet') return newPaper('Meeting notes ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), H.show, { pages: 4 });
+      if (n.dataset.note === 'meet') return newPaper('Meeting notes ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), H.show, { pages: 4, meet: true });
       const g = H.paper.find((p) => p.general && keyOf(p.show) === H.show); // one running general-notes page per show
       return g ? openItem(g) : newPaper('General notes', H.show, { general: true, pages: 8 });
     }
@@ -570,7 +588,7 @@ async function openItem(it) {
   history.pushState({ v: 1 }, '');
   $('home').hidden = true; $('viewer').hidden = false;
   $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.diary ? 'Diary - ' + it.show : it.show;
-  $('send').textContent = it.diary ? 'Save' : 'Send notes';
+  $('send').textContent = it.diary ? 'Save' : 'Send notes'; $('del').hidden = !canDelete(it);
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
   pagesEl.innerHTML = ''; V.pages = []; V.item = it; V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
   V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0;
@@ -1489,7 +1507,7 @@ $('send-go').onclick = async () => {
       prog.textContent = 'Reading your writing';
       job.diary = { diaryId: item.diaryId || item.id, show: item.show || 'Personal', topic: item.topic || '', heading: item.heading || '', toEp: sendEp && item.show !== 'Personal' };
       job.text = (await paperText(item, bytes)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (item.topic || '') + '\ndiary: ' + (job.diary.toEp ? 'also in EP' : 'personal'));
-    } else if (item.paper) { prog.textContent = 'Reading your writing for EP'; job.paper = { show: item.show, heading: item.heading || '' }; job.text = await paperText(item, bytes); }
+    } else if (item.paper) { prog.textContent = 'Reading your writing for EP'; job.paper = { show: item.show, heading: item.heading || '', meet: isMeet(item) }; job.text = await paperText(item, bytes); }
     else if (item.mirror) { const t = item.name.replace(/\.pdf$/i, ''); job.name = 'NOTES - ' + item.name; job.paper = { show: item.show, heading: ((window.__trTestHead ? 'PAD TEST ' : '') + 'Notes on ' + t).slice(0, 100) }; job.text = mirrorText(item, job.paper.heading); }
     if (!saved) toast('Sending a copy now - the pad storage is full.', 5000);
     await DB.put('outbox', job.id, job);
@@ -1516,6 +1534,7 @@ async function sendJobNow(job) {
     const dir = await Drive.subfolder(job.paper.show, F.back);
     await Drive.upload(job.name, job.bytes, dir, props);
     await Drive.upload(job.name.replace(/\.pdf$/i, '') + '.txt', new TextEncoder().encode(job.text || ''), dir, props, 'text/plain');
+    if (!job.name.startsWith('NOTES - ')) try { await fileToShowFolder(job); } catch (e) { console.warn('show folder copy', e); } // a copy in the show's own Drive folder
   } else await Drive.upload(job.name, job.bytes, F.back, { reviewOf: job.id });
   await DB.delIf('outbox', job.id, (j) => j.at === job.at);
   const meta = (await DB.get('meta', job.id)) || {}; meta.sentDone = new Date().toISOString(); meta.sentAt = meta.sentDone;
@@ -1983,6 +2002,76 @@ const EpView = (() => {
   return { render, pull, ago: () => Date.now() - pulledAt };
 })();
 
+/* ---------------------------------------------------------------- his pages in the show's own Drive folder */
+// A sent meeting page goes to "<show folder>/Meeting notes", any other page to "<show folder>/Notes" - the same file is
+// updated on every resend. Never into a folder anyone outside tryfer.co.za can open (ADSW is shared with George).
+const sharedCache = new Map();
+async function sharedOutside(folder) {
+  if (sharedCache.has(folder)) return sharedCache.get(folder);
+  let out = true;
+  try {
+    const r = await Drive.json('/files/' + folder + '/permissions?supportsAllDrives=true&fields=permissions(type,emailAddress,domain)');
+    out = (r.permissions || []).some((p) => p.type === 'anyone' || (p.type === 'domain' && p.domain !== 'tryfer.co.za') || ((p.type === 'user' || p.type === 'group') && !/@tryfer\.co\.za$/i.test(p.emailAddress || '')));
+  } catch { out = true; }
+  sharedCache.set(folder, out); return out;
+}
+async function fileToShowFolder(job) {
+  const ep = (H.epFolders || []).find((f) => f.name === job.paper.show);
+  if (!ep?.folder || /shared/i.test(ep.status || '') || await sharedOutside(ep.folder)) return;
+  const dir = await Drive.sharedSub(job.paper.meet ? 'Meeting notes' : 'Notes', ep.folder);
+  const have = (await Drive.findAll(`'${dir}' in parents and appProperties has { key='noteId' and value='${job.id}' }`))[0];
+  if (have) {
+    const r = await Drive.fetch('https://www.googleapis.com/upload/drive/v3/files/' + have.id + '?uploadType=media&supportsAllDrives=true', { method: 'PATCH', headers: { 'Content-Type': 'application/pdf' }, body: new Blob([job.bytes], { type: 'application/pdf' }) });
+    if (!r.ok) throw new Error('show folder update ' + r.status);
+  } else {
+    const name = (ymdL(new Date()) + ' ' + (job.paper.heading || 'Note')).replace(/[\\/:*?"<>|]+/g, '-').slice(0, 110) + '.pdf';
+    await Drive.upload(name, job.bytes, dir, { kind: 'padnote', noteId: job.id, show: job.paper.show.slice(0, 90) });
+  }
+}
+
+/* ---------------------------------------------------------------- delete: his own pages and diary entries */
+// Renaldo 21 Dec 2026: "I should be able to delete notes and shit myself". Gone from every device's list at once;
+// the Drive copies move to a Deleted folder (Tryfer Pad/Deleted, or z_deleted in a show folder) - never thrown away.
+const canDelete = (it) => !!(it && (it.paper || it.diary));
+$('del').onclick = () => {
+  const it = V.item; if (!canDelete(it)) return;
+  $('del-summary').innerHTML = `Delete <b>${esc(it.heading || it.name.replace(/\.pdf$/i, ''))}</b>?<br>It goes off this pad and out of your lists. Copies in Drive move to a Deleted folder.${it.diary ? '' : ' Anything EP already took in stays in EP.'}`;
+  $('delsheet').hidden = false;
+};
+$('del-cancel').onclick = () => ($('delsheet').hidden = true);
+$('delsheet').addEventListener('click', (e) => { if (e.target.id === 'delsheet') $('delsheet').hidden = true; });
+$('del-go').onclick = async () => {
+  const it = V.item; $('delsheet').hidden = true; if (!canDelete(it)) return;
+  V.inkReady = false; clearTimeout(saveT); // closing must not save the deleted page's marks again
+  const d = it.diary ? { key: 'diaryId', val: it.diaryId || it.id } : { key: 'noteId', val: it.id };
+  const ids = it.diary ? [...H.diary, ...H.diaryRemote].filter((x) => (x.diaryId || x.id) === d.val).map((x) => x.id) : [it.id];
+  H.paper = H.paper.filter((x) => !ids.includes(x.id)); H.diary = H.diary.filter((x) => !ids.includes(x.id)); H.diaryRemote = H.diaryRemote.filter((x) => !ids.includes(x.id));
+  await DB.put('kv', 'paper', { items: H.paper }); await DB.put('kv', 'diary', { items: H.diary }); await DB.put('kv', 'diaryremote', { items: H.diaryRemote });
+  for (const id of ids) for (const st of ['files', 'ink', 'meta', 'outbox']) await DB.del(st, id).catch(() => {});
+  const q = (await DB.get('kv', 'deletes')) || []; q.push(d); await DB.put('kv', 'deletes', q);
+  const tomb = (await DB.get('kv', 'tomb')) || []; tomb.push(d.val); await DB.put('kv', 'tomb', tomb.slice(-500)); // never comes back from a Drive list
+  H.items = withPaper(H.drive || []); history.back(); toast('Deleted');
+  flushDeletes();
+};
+let deleting = false;
+async function flushDeletes() { // move the Drive copies of deleted pages into Deleted folders
+  if (deleting || !navigator.onLine) return; deleting = true;
+  try {
+    for (;;) {
+      const q = (await DB.get('kv', 'deletes')) || []; if (!q.length) break;
+      const d = q[0], F = await Drive.folders();
+      for (const f of await Drive.findAll(`appProperties has { key='${d.key}' and value='${d.val}' }`)) {
+        const from = (f.parents || [])[0]; if (!from) continue;
+        const to = f.driveId ? await Drive.sharedSub('z_deleted', from) : (F.deleted ||= await Drive.subfolder('Deleted', F.root));
+        if (to !== from) await Drive.move(f.id, from, to);
+      }
+      await DB.put('kv', 'folders', F); await DB.put('kv', 'deletes', ((await DB.get('kv', 'deletes')) || []).slice(1));
+    }
+  } catch (e) { console.warn('delete: Drive copies not moved yet', e); }
+  finally { deleting = false; }
+}
+setInterval(flushDeletes, 5 * 60 * 1000);
+
 /* ---------------------------------------------------------------- diary: ideas and plans, his own (Renaldo 21 Dec 2026) */
 // One entry = a pen page + its .txt twin in Drive "Tryfer Pad/3 DIARY/". Only he sees it. It goes to a show's EP notes
 // only when he taps "Also put it in EP" on Save ("I will send to EP if needed or personal"). The list shows what still
@@ -2003,7 +2092,8 @@ const Diary = (() => {
       const dir = await Drive.diaryFolder(), files = await Drive.children(dir), T = await texts();
       const newest = (m, f) => { const k = f.appProperties.diaryId; if (!m.has(k) || f.modifiedTime > m.get(k).modifiedTime) m.set(k, f); };
       const pdfs = new Map(), txts = new Map();
-      for (const f of files) if ((f.appProperties || {}).kind === 'diary' && f.appProperties.diaryId) newest(f.mimeType === 'application/pdf' ? pdfs : txts, f);
+      const tomb = new Set((await DB.get('kv', 'tomb')) || []);
+      for (const f of files) if ((f.appProperties || {}).kind === 'diary' && f.appProperties.diaryId && !tomb.has(f.appProperties.diaryId)) newest(f.mimeType === 'application/pdf' ? pdfs : txts, f);
       for (const [k, f] of txts) if (T[k]?.id !== f.id) T[k] = { id: f.id, text: await (await Drive.fetch(DRIVE + '/files/' + f.id + '?alt=media')).text() };
       H.diaryRemote = [...pdfs.values()].map((f) => { const ap = f.appProperties; return { id: f.id, name: f.name, md5: f.md5Checksum || '', size: +f.size || 0, modified: f.modifiedTime, show: ap.show || 'Personal', topic: ap.topic || '', heading: ap.heading || '', diaryId: ap.diaryId, diary: true, remote: true }; });
       await DB.put('kv', 'diarytxt', T); await DB.put('kv', 'diaryremote', { items: H.diaryRemote });

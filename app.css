@@ -324,4 +324,9 @@ textarea:focus{outline:2px solid var(--teal-hi);outline-offset:-2px}
 .crumbs .sep{color:var(--grey)}
 .mdir{display:flex;align-items:center;gap:12px;width:100%;min-height:60px;padding:0 20px;border:0;border-bottom:1px solid var(--line);background:transparent;text-align:left;font-size:18px}
 .mdir:active{background:var(--panel-2)}
+.nfold{border-top:1px solid var(--line)}
+.nfold .fn{margin-left:auto;color:var(--grey);font-family:"Barlow Condensed",sans-serif;font-size:17px}
+.nfold.on{background:var(--panel-2)}
+.delbtn{padding:0 12px;margin-right:8px}
+.delgo{background:#c0392b;border-color:#c0392b}
 .item.mother{opacity:.55}

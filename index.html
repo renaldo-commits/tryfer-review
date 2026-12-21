@@ -86,6 +86,7 @@
       <div id="doc-name" class="doc-name"></div>
     </div>
     <div id="page-ind" class="page-ind">1 / 1</div>
+    <button id="del" class="btn btn-ghost delbtn" type="button" hidden>Delete</button>
     <button id="send" class="btn btn-send" type="button">Send notes</button>
   </header>
 
@@ -189,6 +190,17 @@
     </div>
   </div>
 
+  <!-- delete sheet -->
+  <div id="delsheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">Delete</span></div>
+      <p id="del-summary" class="send-summary"></p>
+      <div class="send-actions">
+        <button id="del-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="del-go" class="btn btn-send delgo" type="button">Delete</button>
+      </div>
+    </div>
+  </div>
   <!-- send sheet -->
   <div id="sendsheet" class="sheet" hidden>
     <div class="sheet-card">
