@@ -37,6 +37,7 @@
     <button class="htab" data-view="review" type="button">Review <span id="tab-review-n" class="tabn" hidden></span></button>
     <button class="htab" data-view="cal" type="button">Calendar</button>
     <button class="htab" data-view="ep" type="button">EP</button>
+    <button class="htab" data-view="diary" type="button">Diary</button>
   </nav>
   <button id="install" class="btn install-strip" type="button" hidden>Add Tryfer Review to the home screen</button>
   <div id="status" class="status" hidden></div>
@@ -52,6 +53,20 @@
       <div class="send-actions">
         <button id="paper-cancel" class="btn btn-ghost" type="button">Cancel</button>
         <button id="paper-go" class="btn btn-send" type="button">Start writing</button>
+      </div>
+    </div>
+  </div>
+  <div id="diarysheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">New diary entry</span></div>
+      <input id="diary-head" class="paper-head" type="text" maxlength="80" placeholder="What is it about - e.g. Fan zone idea" autocomplete="off">
+      <div class="paper-for-label">About</div>
+      <div id="diary-for" class="paper-for"></div>
+      <div class="paper-for-label">Kind</div>
+      <div id="diary-kind" class="paper-for"></div>
+      <div class="send-actions">
+        <button id="diary-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="diary-go" class="btn btn-send" type="button">Start writing</button>
       </div>
     </div>
   </div>
@@ -179,6 +194,7 @@
     <div class="sheet-card">
       <div class="sheet-head"><span class="kicker">Send notes</span></div>
       <p id="send-summary" class="send-summary"></p>
+      <button id="send-ep" class="btn btn-ghost toep" type="button" hidden></button>
       <div class="send-actions">
         <button id="send-cancel" class="btn btn-ghost" type="button">Cancel</button>
         <button id="send-go" class="btn btn-send" type="button">Send</button>

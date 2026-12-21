@@ -119,6 +119,10 @@ const Drive = {
     await DB.put('kv', 'folders', f);
     return f;
   },
+  async diaryFolder() { // Tryfer Pad/3 DIARY - his own entries, never shared, never read by EP
+    const F = await this.folders(); if (F.diary) return F.diary;
+    F.diary = await this.subfolder('3 DIARY', F.root); await DB.put('kv', 'folders', F); return F.diary;
+  },
   async subfolder(name, parent) { // find or make one folder inside parent
     const have = await this.folder(name, parent); if (have) return have;
     const r = await (await this.fetch(DRIVE + '/files?fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -224,7 +228,7 @@ function guessShow(name) {
 }
 
 /* ---------------------------------------------------------------- home */
-const H = { items: [], paper: [], old: [], shows: [], tab: ls0('tr.tab', 'shows'), show: ls0('tr.show', ''), openOld: false, showPast: false, epFolders: [], calEvents: [], mirror: new Map() };
+const H = { items: [], paper: [], old: [], shows: [], tab: ls0('tr.tab', 'shows'), show: ls0('tr.show', ''), openOld: false, showPast: false, epFolders: [], calEvents: [], mirror: new Map(), diary: [], diaryRemote: [], dq: '', dsel: ls0('tr.dsel', 'All') };
 function ls0(k, d) { try { return localStorage.getItem(k) || d; } catch { return d; } }
 const normN = (s) => ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
 const ymdL = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -278,7 +282,7 @@ function withPaper(drive) {
   H.shows = shows; H.old = old;
   return [...H.paper, ...cur, ...drive.filter((x) => x.special && !x.paper)];
 }
-const findItem = (id) => H.items.find((x) => x.id === id) || H.old.find((x) => x.id === id) || H.mirror.get(id);
+const findItem = (id) => H.items.find((x) => x.id === id) || H.old.find((x) => x.id === id) || H.mirror.get(id) || H.diary.find((x) => x.id === id) || H.diaryRemote.find((x) => x.id === id);
 const fmtDate = (iso) => { if (!iso) return ''; const d = new Date(iso);
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
 const fmtSize = (b) => (b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
@@ -325,12 +329,13 @@ async function renderList() {
   const gen = ++listGen;
   if (H.tab === 'cal') return Plan.render();
   if (H.tab === 'ep') return EpView.render();
+  if (H.tab === 'diary') return Diary.render();
   if (H.tab !== 'shows' && H.tab !== 'review') H.tab = 'shows';
   setTabs();
   const list = $('list');
   const cachedIds = new Set(await DB.keys('files'));
   if (H.items.length || H.old.length) { // the pad keeps the files on his list, what he opened in the last 3 weeks and anything with marks not sent
-    const live = new Set(H.items.map((i) => i.id)), cut = Date.now() - 21 * 864e5;
+    const live = new Set([...H.items, ...H.diary, ...H.diaryRemote].map((i) => i.id)), cut = Date.now() - 21 * 864e5;
     for (const k of [...cachedIds]) {
       const id = String(k).replace(/^pack:/, ''); if (live.has(id) || (V.open && V.item?.id === id)) continue;
       const m = (await DB.get('meta', id)) || {};
@@ -447,6 +452,7 @@ async function refresh() {
     setStatus('');
     H.calEvents = ((await DB.get('kv', 'cal')) || {}).events || [];
     if (EpView.ago() > 5 * 60000) EpView.pull();
+    if (H.tab === 'diary') Diary.pull();
     const drive = await Drive.listReview(); H.items = withPaper(drive);
     await DB.put('kv', 'list', { items: drive, at: new Date().toISOString() });
     await renderList();
@@ -472,7 +478,7 @@ $('list').addEventListener('click', (e) => {
     }
   }
   if (e.target.closest('#oldtoggle')) { H.openOld = !H.openOld; renderList(); return; }
-  if (H.tab === 'cal' || H.tab === 'ep') return;
+  if (H.tab === 'cal' || H.tab === 'ep' || H.tab === 'diary') return;
   const b = e.target.closest('.item'); if (!b) return;
   const it = findItem(b.dataset.id); if (it) openItem(it);
 });
@@ -563,7 +569,8 @@ const countInk = (ink) => { let n = 0; for (const k in ink.pages) n += ink.pages
 async function openItem(it) {
   history.pushState({ v: 1 }, '');
   $('home').hidden = true; $('viewer').hidden = false;
-  $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.show;
+  $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.diary ? 'Diary - ' + it.show : it.show;
+  $('send').textContent = it.diary ? 'Save' : 'Send notes';
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
   pagesEl.innerHTML = ''; V.pages = []; V.item = it; V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
   V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0;
@@ -1229,7 +1236,10 @@ async function saveInkNow() {
   try {
     await DB.put('ink', id, ink);
     const meta = (await DB.get('meta', id)) || {};
-    meta.inkCount = n; meta.inkMd5 = md5; meta.inkAt = new Date().toISOString(); meta.name = name; meta.show = show;
+    const sig = n + ':' + JSON.stringify(ink).length; // closing or hiding a file re-saves it: only a real change makes it 'not sent' again
+    if (!meta.inkSig && meta.inkAt && meta.inkCount === n) meta.inkSig = sig; // first save after this update: same count = no change
+    if (meta.inkSig !== sig || !meta.inkAt) { meta.inkAt = new Date().toISOString(); meta.inkSig = sig; }
+    meta.inkCount = n; meta.inkMd5 = md5; meta.name = name; meta.show = show;
     await DB.put('meta', id, meta);
   } catch (e) {
     toast('Your marks could not be saved on this pad (' + (e?.name || 'storage') + '). Send now so they are not lost.', 8000);
@@ -1451,12 +1461,18 @@ $('send').onclick = () => {
   if (!V.pages.length) return;
   commitNeat(); hidePops();
   const marked = V.pages.filter((pg) => hasInk(pg.i)).length, notes = Object.keys(V.ink.notes).length;
-  $('send-summary').innerHTML = marked
+  sendEp = false; const se = $('send-ep'); se.classList.remove('on');
+  se.hidden = !(V.item.diary && V.item.show !== 'Personal'); se.textContent = 'Also put it in ' + (V.item.show || '') + ' notes in EP';
+  $('send-go').textContent = V.item.diary ? 'Save' : 'Send';
+  if (V.item.diary) $('send-summary').innerHTML = (marked ? `<b>${marked}</b> ${marked === 1 ? 'page' : 'pages'} written. ` : 'Nothing written yet. ') + 'It saves to your <b>Diary</b> - only you see it.';
+  else $('send-summary').innerHTML = marked
     ? `<b>${marked}</b> ${marked === 1 ? 'page has' : 'pages have'} marks${notes ? `, <b>${notes}</b> typed ${notes === 1 ? 'note' : 'notes'}` : ''}.<br>${V.item.mirror ? `It goes to <b>${esc(V.item.show)}</b> in EP as notes on <b>${esc(V.item.name)}</b>. The file in the show folder is not changed.` : `It goes back as <b>${esc(V.item.name)}</b>.`}`
     : 'There are no marks on this file yet. Send it anyway?';
   $('send-progress').hidden = true; $('send-go').disabled = false; $('send-cancel').disabled = false;
   $('sendsheet').hidden = false;
 };
+let sendEp = false;
+$('send-ep').onclick = () => { sendEp = !sendEp; $('send-ep').classList.toggle('on', sendEp); $('send-ep').textContent = (sendEp ? '✓ ' : '') + 'Also put it in ' + (V.item.show || '') + ' notes in EP'; };
 $('send-cancel').onclick = () => ($('sendsheet').hidden = true);
 $('sendsheet').addEventListener('click', (e) => { if (e.target.id === 'sendsheet' && !$('send-go').disabled) $('sendsheet').hidden = true; });
 $('send-go').onclick = async () => {
@@ -1469,15 +1485,19 @@ $('send-go').onclick = async () => {
     const inkAt = ((await DB.get('meta', item.id)) || {}).inkAt || new Date().toISOString();
     const bytes = await flatten();
     const job = { id: item.id, name: item.name, bytes, at: new Date().toISOString(), inkAt };
-    if (item.paper) { prog.textContent = 'Reading your writing for EP'; job.paper = { show: item.show, heading: item.heading || '' }; job.text = await paperText(item, bytes); }
+    if (item.diary) {
+      prog.textContent = 'Reading your writing';
+      job.diary = { diaryId: item.diaryId || item.id, show: item.show || 'Personal', topic: item.topic || '', heading: item.heading || '', toEp: sendEp && item.show !== 'Personal' };
+      job.text = (await paperText(item, bytes)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (item.topic || '') + '\ndiary: ' + (job.diary.toEp ? 'also in EP' : 'personal'));
+    } else if (item.paper) { prog.textContent = 'Reading your writing for EP'; job.paper = { show: item.show, heading: item.heading || '' }; job.text = await paperText(item, bytes); }
     else if (item.mirror) { const t = item.name.replace(/\.pdf$/i, ''); job.name = 'NOTES - ' + item.name; job.paper = { show: item.show, heading: ((window.__trTestHead ? 'PAD TEST ' : '') + 'Notes on ' + t).slice(0, 100) }; job.text = mirrorText(item, job.paper.heading); }
     if (!saved) toast('Sending a copy now - the pad storage is full.', 5000);
     await DB.put('outbox', job.id, job);
     if (!navigator.onLine) { prog.textContent = 'Offline - it sends by itself when the wifi is back'; await sleep(1600); $('sendsheet').hidden = true; return; }
     prog.textContent = 'Sending';
     await sendJob(job);
-    prog.textContent = 'Sent';
-    toast('Sent to 2 MY NOTES BACK');
+    prog.textContent = item.diary ? 'Saved' : 'Sent';
+    toast(item.diary ? (job.diary.toEp ? 'Saved to your Diary and sent to ' + item.show + ' in EP' : 'Saved to your Diary') : 'Sent to 2 MY NOTES BACK');
     await sleep(700); $('sendsheet').hidden = true;
   } catch (e) {
     const queued = !!(await DB.get('outbox', V.item.id).catch(() => null)), kept = ((await DB.get('meta', V.item.id).catch(() => null)) || {}).inkCount === inkCount();
@@ -1490,7 +1510,8 @@ function sendJob(job) { const run = uploading.then(() => sendJobNow(job)); uploa
 async function sendJobNow(job) {
   const cur = await DB.get('outbox', job.id); if (!cur || cur.at !== job.at) return; // already sent, or replaced by a newer send
   const F = await Drive.folders();
-  if (job.paper) {
+  if (job.diary) await Diary.save(job, F);
+  else if (job.paper) {
     const props = { kind: 'paper', show: job.paper.show, heading: job.paper.heading.slice(0, 100), noteId: job.id };
     const dir = await Drive.subfolder(job.paper.show, F.back);
     await Drive.upload(job.name, job.bytes, dir, props);
@@ -1962,11 +1983,132 @@ const EpView = (() => {
   return { render, pull, ago: () => Date.now() - pulledAt };
 })();
 
+/* ---------------------------------------------------------------- diary: ideas and plans, his own (Renaldo 21 Dec 2026) */
+// One entry = a pen page + its .txt twin in Drive "Tryfer Pad/3 DIARY/". Only he sees it. It goes to a show's EP notes
+// only when he taps "Also put it in EP" on Save ("I will send to EP if needed or personal"). The list shows what still
+// matters: the last 14 days and entries about a live show; the rest is under Archive, never deleted.
+const Diary = (() => {
+  const KINDS = ['Idea', 'Plan', 'People', 'Admin'];
+  let pulledAt = 0, pulling = false, err = '', dFor = 'Personal', dKind = '';
+  const liveShow = (show) => show !== 'Personal' && !!(H.epFolders || []).find((f) => f.name === show && f.live);
+  const active = (it) => (it.modified || '') > new Date(Date.now() - 14 * 864e5).toISOString() || liveShow(it.show);
+  const texts = async () => (await DB.get('kv', 'diarytxt')) || {};
+  function all() { // entries made on this device first, then entries saved from another device
+    const mine = new Set(H.diary.map((d) => d.diaryId || d.id));
+    return [...H.diary, ...H.diaryRemote.filter((r) => !mine.has(r.diaryId))].sort((a, b) => (b.modified || '').localeCompare(a.modified || ''));
+  }
+  async function pull() {
+    if (pulling || !navigator.onLine) return; pulling = true; err = '';
+    try {
+      const dir = await Drive.diaryFolder(), files = await Drive.children(dir), T = await texts();
+      const newest = (m, f) => { const k = f.appProperties.diaryId; if (!m.has(k) || f.modifiedTime > m.get(k).modifiedTime) m.set(k, f); };
+      const pdfs = new Map(), txts = new Map();
+      for (const f of files) if ((f.appProperties || {}).kind === 'diary' && f.appProperties.diaryId) newest(f.mimeType === 'application/pdf' ? pdfs : txts, f);
+      for (const [k, f] of txts) if (T[k]?.id !== f.id) T[k] = { id: f.id, text: await (await Drive.fetch(DRIVE + '/files/' + f.id + '?alt=media')).text() };
+      H.diaryRemote = [...pdfs.values()].map((f) => { const ap = f.appProperties; return { id: f.id, name: f.name, md5: f.md5Checksum || '', size: +f.size || 0, modified: f.modifiedTime, show: ap.show || 'Personal', topic: ap.topic || '', heading: ap.heading || '', diaryId: ap.diaryId, diary: true, remote: true }; });
+      await DB.put('kv', 'diarytxt', T); await DB.put('kv', 'diaryremote', { items: H.diaryRemote });
+      pulledAt = Date.now();
+    } catch (e) { err = e instanceof NeedSignIn ? 'Google is not connected on this device' : e.message; }
+    finally { pulling = false; if (H.tab === 'diary' && !V.open) renderRes(); }
+  }
+  /** Save: the page + its text into 3 DIARY; the older save of the same entry moves to 3 DIARY/z_old (never deleted) */
+  async function save(job, F) {
+    const D = job.diary, dir = await Drive.diaryFolder();
+    const props = { kind: 'diary', diaryId: D.diaryId, show: D.show.slice(0, 90), topic: D.topic, heading: D.heading.slice(0, 90) };
+    const a = await Drive.upload(job.name, job.bytes, dir, props);
+    const b = await Drive.upload(job.name.replace(/\.pdf$/i, '') + '.txt', new TextEncoder().encode(job.text || ''), dir, props, 'text/plain');
+    const T = await texts(); T[D.diaryId] = { id: b.id, text: job.text || '' }; await DB.put('kv', 'diarytxt', T);
+    try {
+      const older = (await Drive.children(dir)).filter((f) => f.appProperties?.diaryId === D.diaryId && f.id !== a.id && f.id !== b.id);
+      if (older.length) {
+        const zold = await Drive.subfolder('z_old', dir);
+        for (const f of older) await Drive.fetch(DRIVE + '/files/' + f.id + '?addParents=' + zold + '&removeParents=' + dir + '&fields=id', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      }
+    } catch (e) { console.warn('diary: older save not moved', e); }
+    if (D.toEp) { // his choice on Save: the same page also goes to that show's notes in EP (padNotesIntake)
+      const ep = await Drive.subfolder(D.show, F.back), heading = (D.heading + ' - from the diary').slice(0, 100); // keeps a PAD TEST heading first, so EP skips tests
+      const pp = { kind: 'paper', show: D.show, heading, noteId: job.id }, name = job.name.replace(/ DIARY - /, ' NOTE - ');
+      await Drive.upload(name, job.bytes, ep, pp);
+      await Drive.upload(name.replace(/\.pdf$/i, '') + '.txt', new TextEncoder().encode((job.text || '').replace(/^heading: .*$/m, 'heading: ' + heading)), ep, pp, 'text/plain');
+    }
+  }
+  async function newEntry(heading, show, topic) {
+    const d = new Date(), id = 'diary-' + d.getTime();
+    const bytes = await makePaper(heading, show === 'Personal' ? 'DIARY' : 'DIARY - ' + show, 3);
+    const name = `${ymdL(d)} DIARY - ${show} - ${heading}`.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 120) + '.pdf';
+    const it = { id, diaryId: id, name, show, topic, heading, modified: d.toISOString(), size: bytes.byteLength, md5: '', diary: true };
+    await DB.put('files', id, { bytes, md5: '', name, at: Date.now() });
+    H.diary.unshift(it); await DB.put('kv', 'diary', { items: H.diary });
+    openItem(it);
+  }
+  window.__trTestDiary = (show) => newEntry('PAD TEST ' + new Date().toISOString().slice(11, 16), show || 'Personal', 'Idea'); // pad test only
+  async function render() {
+    setTabs(); if (H.tab !== 'diary') return;
+    if (Date.now() - pulledAt > 5 * 60000) pull();
+    $('list').innerHTML = `<div class="diarybar"><button class="planbtn" id="dnew" type="button">New entry</button><input id="dq" class="dsearch" type="search" placeholder="Search the diary" autocomplete="off" value="${esc(H.dq)}"></div><div id="dres"></div>`;
+    await renderRes();
+  }
+  async function renderRes() {
+    const box = $('dres'); if (H.tab !== 'diary' || !box) return;
+    const T = await texts(), outbox = new Set(await DB.keys('outbox'));
+    const items = all(), act = items.filter(active), arch = items.filter((i) => !active(i));
+    const shows = [...new Set(act.map((i) => i.show))].sort((a, b) => (a === 'Personal' ? -1 : b === 'Personal' ? 1 : a.localeCompare(b)));
+    if (H.dsel !== 'All' && H.dsel !== 'Archive' && !shows.includes(H.dsel)) H.dsel = 'All';
+    const q = H.dq.toLowerCase().trim();
+    const hay = (i) => [i.heading, i.show, i.topic, T[i.diaryId || i.id]?.text || ''].join(' ').toLowerCase();
+    let pool, title;
+    if (q) { pool = items.filter((i) => hay(i).includes(q)); title = 'Found'; }
+    else if (H.dsel === 'Archive') { pool = arch; title = 'Archive'; }
+    else if (H.dsel === 'All') { pool = act; title = 'Diary'; }
+    else { pool = act.filter((i) => i.show === H.dsel); title = H.dsel; }
+    const chip = (v, label, n) => `<button class="folder ${H.dsel === v && !q ? 'on' : ''}" data-dsel="${esc(v)}" type="button"><span class="fname">${esc(label)}</span><span class="fn">${n || ''}</span></button>`;
+    let html = '<div class="folders sm">' + chip('All', 'All', act.length) + shows.map((s) => chip(s, s, act.filter((i) => i.show === s).length)).join('') + (arch.length ? chip('Archive', 'Archive', arch.length) : '') + '</div>';
+    html += `<div class="group-head"><h2>${esc(title)}</h2><span class="count">${pool.length}</span></div>`;
+    if (!items.length) html += '<div class="empty"><b>No diary entries yet.</b><br>Tap New entry and write. It gets the date by itself and only you see it.</div>';
+    else if (!pool.length) html += `<div class="empty">${q ? 'Nothing in the diary has those words.' : 'Nothing here.'}</div>`;
+    for (const it of pool) {
+      const m = (await DB.get('meta', it.id)) || {}, txt = (T[it.diaryId || it.id]?.text || '').split('\n').filter((l) => l.trim() && !/^(heading|show|date|kind|diary):|^handwriting page \d+/i.test(l) && !['diary', normN('DIARY - ' + it.show).trim(), normN(it.heading).trim()].includes(normN(l).trim())).join(' ');
+      const chips = [`<span class="chip show">${esc(it.show)}</span>`];
+      if (it.topic) chips.push(`<span class="chip">${esc(it.topic)}</span>`);
+      if (outbox.has(it.id)) chips.push('<span class="chip wait">Waiting to save</span>');
+      else if (m.inkCount && !inkSent(m)) chips.push('<span class="chip unsent">Not saved</span>');
+      html += `<button class="item" data-id="${esc(it.id)}" type="button"><span class="pdf paper ${m.inkCount ? 'has-ink' : ''}"></span><span class="main"><div class="name">${esc(it.heading || 'Diary')}</div>
+        <div class="meta">${esc(fmtDate(it.modified))}</div>${txt ? `<div class="snip">${esc(txt.slice(0, 160))}</div>` : ''}<div class="chips">${chips.join('')}</div></span></button>`;
+    }
+    html += `<div class="idle-upd calupd">Only you see your diary. An entry goes to EP only when you tap "Also put it in EP" as you save. Older than 14 days and not about a live show = Archive.${err ? ' · ' + esc(err) : ''}</div>`;
+    box.innerHTML = html;
+  }
+  function openSheet() {
+    const opts = ['Personal', ...H.shows.filter((s) => s.when <= 1 && s.key !== 'MEETINGS' && !/^pad test$/i.test(s.key)).map((s) => s.key)];
+    if (!opts.includes(dFor)) dFor = 'Personal';
+    $('diary-for').innerHTML = opts.map((o) => `<button type="button" data-v="${esc(o)}" class="${o === dFor ? 'on' : ''}">${esc(o)}</button>`).join('');
+    $('diary-kind').innerHTML = KINDS.map((o) => `<button type="button" data-v="${esc(o)}" class="${o === dKind ? 'on' : ''}">${esc(o)}</button>`).join('');
+    $('diary-head').value = ''; $('diarysheet').hidden = false;
+  }
+  $('diary-for').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; dFor = b.dataset.v; $('diary-for').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+  $('diary-kind').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; dKind = dKind === b.dataset.v ? '' : b.dataset.v; $('diary-kind').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x.dataset.v === dKind)); });
+  $('diary-cancel').onclick = () => ($('diarysheet').hidden = true);
+  $('diarysheet').addEventListener('click', (e) => { if (e.target.id === 'diarysheet') $('diarysheet').hidden = true; });
+  $('diary-go').onclick = () => {
+    const heading = toLatin($('diary-head').value).replace(/\s+/g, ' ').trim() || (dKind || 'Diary') + ' ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    $('diary-head').blur(); $('diarysheet').hidden = true; newEntry(heading, dFor, dKind);
+  };
+  $('list').addEventListener('click', (e) => {
+    if (H.tab !== 'diary') return;
+    if (e.target.closest('#dnew')) return openSheet();
+    const c = e.target.closest('[data-dsel]'); if (c) { H.dsel = c.dataset.dsel; H.dq = ''; const q = $('dq'); if (q) q.value = ''; localStorage.setItem('tr.dsel', H.dsel); renderRes(); return; }
+    const b = e.target.closest('.item'); if (b) { const it = findItem(b.dataset.id); if (it) openItem(it); }
+  });
+  $('list').addEventListener('input', (e) => { if (H.tab === 'diary' && e.target.id === 'dq') { H.dq = e.target.value; renderRes(); } });
+  return { render, renderRes, pull, save };
+})();
+
 /* ---------------------------------------------------------------- start */
 (async () => {
   readPairFromHash();
   setNet();
   const cached = await DB.get('kv', 'list'); H.paper = (await DB.get('kv', 'paper'))?.items || [];
+  H.diary = (await DB.get('kv', 'diary'))?.items || []; H.diaryRemote = (await DB.get('kv', 'diaryremote'))?.items || [];
   H.epFolders = (await DB.get('kv', 'ep'))?.folders || []; H.calEvents = ((await DB.get('kv', 'cal')) || {}).events || [];
   if (cached || H.paper.length) { H.items = withPaper(cached?.items || []); await renderList(); }
   else $('list').innerHTML = '<div class="empty">Loading the review list.</div>';
