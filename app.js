@@ -2,6 +2,7 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
 import { CONFIG } from './config.js';
 import { smooth, smoothNeat, autoStraight, levelGroup, recognize, straightenHL, neatGroup, plen } from './neat.js';
+import { fileShow } from './filing.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 const PDF_OPTS = { standardFontDataUrl: './vendor/standard_fonts/', isEvalSupported: false };
@@ -128,28 +129,34 @@ const Drive = {
     const out = []; let page = '';
     do {
       const r = await this.json('/files?q=' + this.q(`'${parent}' in parents and trashed=false`) +
-        '&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,appProperties)&pageSize=200' + (page ? '&pageToken=' + page : ''));
+        '&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,appProperties)&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true' + (page ? '&pageToken=' + page : ''));
       out.push(...(r.files || [])); page = r.nextPageToken || '';
     } while (page);
     return out;
   },
+  /** every PDF in 1 TO REVIEW/<SHOW>/ (show drawings), loose in 1 TO REVIEW or tagged review=1 (special requests),
+   *  and in Tryfer Pad/Old (older revisions, filed by pad_drive.py tidy - never deleted) */
   async listReview() {
     const F = await this.folders();
-    const top = await this.children(F.out);
+    if (!F.old) { const o = await this.folder('Old', F.root); if (o) { F.old = o; await DB.put('kv', 'folders', F); } }
+    const [top, oldFiles] = await Promise.all([this.children(F.out), F.old ? this.children(F.old) : []]);
     const items = [];
-    const add = (f, folderName) => {
+    const add = (f, folderName, old) => {
       if (f.mimeType !== 'application/pdf') return;
-      items.push({ id: f.id, name: f.name, size: +f.size || 0, modified: f.modifiedTime, md5: f.md5Checksum || '',
-        ap: f.appProperties || {}, show: folderName || f.appProperties?.show || guessShow(f.name) });
+      const ap = f.appProperties || {};
+      items.push({ id: f.id, name: f.name, size: +f.size || 0, modified: f.modifiedTime, md5: f.md5Checksum || '', ap,
+        show: folderName || ap.show || guessShow(f.name), old: !!old, special: !old && (!folderName || ap.review === '1'), ask: ap.ask || '' });
     };
-    for (const f of top) {
-      if (f.mimeType === 'application/vnd.google-apps.folder') (await this.children(f.id)).forEach((c) => add(c, f.name));
-      else add(f, '');
-    }
+    const dirs = top.filter((f) => f.mimeType === 'application/vnd.google-apps.folder');
+    const inDirs = await Promise.all(dirs.map((d) => this.children(d.id)));
+    dirs.forEach((d, k) => inDirs[k].forEach((c) => add(c, d.name, false)));
+    for (const f of top) if (f.mimeType !== 'application/vnd.google-apps.folder') add(f, '', false);
+    for (const f of oldFiles) add(f, f.appProperties?.show || '', true);
     items.sort((a, b) => (b.modified || '').localeCompare(a.modified || ''));
     return items;
   },
-  async download(id) { return new Uint8Array(await (await this.fetch(DRIVE + '/files/' + id + '?alt=media')).arrayBuffer()); },
+  async download(id) { return new Uint8Array(await (await this.fetch(DRIVE + '/files/' + id + '?alt=media&supportsAllDrives=true')).arrayBuffer()); },
+  async exportPdf(id) { return new Uint8Array(await (await this.fetch(DRIVE + '/files/' + id + '/export?mimeType=application/pdf')).arrayBuffer()); },
   /** stream a file: onChunk(bytesSoFar, total) is called as the data arrives; returns all the bytes */
   async stream(id, size, onChunk) {
     const r = await this.fetch(DRIVE + '/files/' + id + '?alt=media');
@@ -217,8 +224,61 @@ function guessShow(name) {
 }
 
 /* ---------------------------------------------------------------- home */
-const H = { items: [], paper: [] };
-const withPaper = (list) => [...H.paper, ...list.filter((x) => !x.paper)]; // his own paper notes sit on top of the review files
+const H = { items: [], paper: [], old: [], shows: [], tab: ls0('tr.tab', 'shows'), show: ls0('tr.show', ''), openOld: false, showPast: false, epFolders: [], calEvents: [], mirror: new Map() };
+function ls0(k, d) { try { return localStorage.getItem(k) || d; } catch { return d; } }
+const normN = (s) => ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+const ymdL = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const dshort = (s) => { const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00' : s); return isNaN(d) ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : '2-digit' }); };
+/** the EP show (and its Drive folder) a pad show folder belongs to: its name inside the EP name or folder name, a live show first */
+function epFor(name) {
+  const n = normN(name); if (!n.trim()) return null;
+  const F = H.epFolders || [];
+  const exact = F.find((f) => normN(f.name) === n || normN(f.folderName) === n); if (exact) return exact;
+  const hits = F.filter((f) => normN(f.name).includes(n) || normN(f.folderName).includes(n));
+  const live = hits.filter((f) => f.live), pool = live.length ? live : hits;
+  return pool.sort((a, b) => (b.showDate || '').localeCompare(a.showDate || ''))[0] || null;
+}
+/** one key per show: the EP show name when EP has the show, else the pad folder name */
+function keyOf(name) {
+  if (!name || name === 'MEETINGS' || /^pad test$/i.test(name)) return name || 'Other';
+  const e = epFor(name); return e ? e.name : name;
+}
+/** a show's day: EP's show date, else the first calendar event that names it */
+function calDate(names) {
+  for (const e of H.calEvents || []) {
+    const t = normN(e.title);
+    if (names.some((n) => n && n.trim() && t.includes(normN(n)))) { const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(e.start) ? e.start + 'T00:00:00' : e.start); if (!isNaN(d)) return ymdL(d); }
+  }
+  return '';
+}
+/** Drive list -> what he sees: every show (EP's Drive folders + the pad's show folders) in calendar order;
+ *  per show the newest revision of each drawing in pack order, older ones under Old */
+function withPaper(drive) {
+  H.drive = drive;
+  const map = new Map();
+  const get = (key) => { if (!map.has(key)) map.set(key, { key, pad: '', ep: null, current: [], old: [] }); return map.get(key); };
+  for (const f of H.epFolders || []) get(f.name).ep = f;
+  const byShow = new Map();
+  for (const it of drive) if (!it.paper && !it.special) { const k = keyOf(it.show); if (!byShow.has(k)) byShow.set(k, []); byShow.get(k).push(it); const s = get(k); if (!s.pad) s.pad = it.show; }
+  const cur = [], old = [];
+  for (const [k, list] of byShow) { const f = fileShow(list), s = get(k); s.current = f.current; s.old = f.old; cur.push(...f.current); old.push(...f.old); }
+  for (const p of H.paper) { const s = get(keyOf(p.show)); if (!s.pad && !s.ep) s.pad = p.show; }
+  const today = ymdL(new Date());
+  const newest = (s) => [...s.current, ...H.paper.filter((p) => keyOf(p.show) === s.key)].reduce((m, x) => (x.modified > m ? x.modified : m), '');
+  for (const s of map.values()) {
+    s.date = s.ep?.showDate || calDate([s.pad, s.key]); s.end = s.ep?.showEndDate || s.date; s.newest = newest(s);
+    // 0 = coming up (by date), 1 = no date but active, 2 = past, 3 = MEETINGS, 4 = Pad Test
+    s.when = /^pad test$/i.test(s.key) ? 4 : s.key === 'MEETINGS' ? 3
+      : s.date ? (s.end >= today ? 0 : (s.ep?.live || s.newest > new Date(Date.now() - 14 * 864e5).toISOString()) ? 1 : 2)
+      : (s.current.length || s.ep?.live || s.newest) ? 1 : 2;
+  }
+  const shows = [...map.values()].sort((a, b) => a.when - b.when
+    || (a.when === 0 ? a.date.localeCompare(b.date) : a.when === 2 ? (b.date || '').localeCompare(a.date || '') : b.newest.localeCompare(a.newest))
+    || a.key.localeCompare(b.key));
+  H.shows = shows; H.old = old;
+  return [...H.paper, ...cur, ...drive.filter((x) => x.special && !x.paper)];
+}
+const findItem = (id) => H.items.find((x) => x.id === id) || H.old.find((x) => x.id === id) || H.mirror.get(id);
 const fmtDate = (iso) => { if (!iso) return ''; const d = new Date(iso);
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
 const fmtSize = (b) => (b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
@@ -235,47 +295,145 @@ function fileState(it, meta) {
   const fixed = ap.fixed || '';
   return { sent, got, fixed, fresh: !!ap.prev };
 }
+async function itemHtml(it, outbox, cachedIds, opts = {}) {
+  const meta = (await DB.get('meta', it.id)) || {};
+  const S = fileState(it, meta);
+  const chips = [];
+  if (outbox.has(it.id)) chips.push('<span class="chip wait">Waiting to send</span>');
+  if (S.fresh && !it.old) chips.push('<span class="chip sent">New version</span>');
+  if (meta.inkCount && !inkSent(meta)) chips.push(`<span class="chip unsent">${meta.inkCount} marks not sent</span>`);
+  if (cachedIds.has(it.id)) chips.push('<span class="chip">On this pad</span>');
+  if (opts.show) chips.unshift(`<span class="chip show">${esc(it.show)}</span>`);
+  const track = (S.sent || S.got || S.fixed) ? `<div class="track">
+      <span class="${S.sent ? 'on' : ''}">Sent${S.sent ? ' ' + esc(fmtDate(S.sent)) : ''}</span>
+      <span class="${S.got ? 'on' : ''}">Notes received${S.got ? ' ' + esc(fmtDate(S.got)) : ''}</span>
+      <span class="${S.fixed ? 'on' : ''}">Fixed${S.fixed ? ' ' + esc(fmtDate(S.fixed)) : ''}</span></div>` : '';
+  return `<button class="item ${it.old ? 'old' : ''}" data-id="${esc(it.id)}" type="button">
+    <span class="pdf ${meta.inkCount ? 'has-ink' : ''} ${it.paper ? 'paper' : ''}"></span>
+    <span class="main"><div class="name">${esc(it.name.replace(/\.pdf$/i, ''))}</div>
+    ${it.ask ? `<div class="ask">${esc(it.ask)}</div>` : ''}
+    <div class="meta">${esc(fmtDate(it.modified))}${it.size ? ' · ' + esc(fmtSize(it.size)) : ''}</div>
+    ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}${track}</span></button>`;
+}
+function setTabs() {
+  const special = H.items.filter((x) => x.special).length;
+  document.querySelectorAll('#tabs .htab').forEach((b) => b.classList.toggle('on', b.dataset.view === H.tab));
+  const rb = $('tab-review-n'); rb.textContent = special || ''; rb.hidden = !special;
+}
+let listGen = 0;
 async function renderList() {
+  const gen = ++listGen;
+  if (H.tab === 'cal') return Plan.render();
+  if (H.tab === 'ep') return EpView.render();
+  if (H.tab !== 'shows' && H.tab !== 'review') H.tab = 'shows';
+  setTabs();
   const list = $('list');
   const cachedIds = new Set(await DB.keys('files'));
-  if (H.items.length) {
-    const live = new Set(H.items.map((i) => i.id));
-    for (const k of [...cachedIds]) { const id = String(k).replace(/^pack:/, ''); if (!live.has(id) && !(V.open && V.item?.id === id)) { DB.del('files', k).catch(() => {}); cachedIds.delete(k); } }
+  if (H.items.length || H.old.length) { // the pad keeps the files on his list, what he opened in the last 3 weeks and anything with marks not sent
+    const live = new Set(H.items.map((i) => i.id)), cut = Date.now() - 21 * 864e5;
+    for (const k of [...cachedIds]) {
+      const id = String(k).replace(/^pack:/, ''); if (live.has(id) || (V.open && V.item?.id === id)) continue;
+      const m = (await DB.get('meta', id)) || {};
+      if ((m.inkCount && !inkSent(m)) || (m.openedAt || 0) > cut) continue;
+      DB.del('files', k).catch(() => {}); cachedIds.delete(k);
+    }
   }
   for (const k of [...cachedIds]) if (String(k).startsWith('pack:')) cachedIds.add(String(k).slice(5));
   const outbox = new Set(await DB.keys('outbox'));
-  const groups = new Map();
-  for (const it of H.items) { if (!groups.has(it.show)) groups.set(it.show, []); groups.get(it.show).push(it); }
-  if (!H.items.length) {
-    list.innerHTML = `<div class="empty"><b>Nothing to review.</b><br>Files put in Drive &gt; Tryfer Pad &gt; 1 TO REVIEW show up here, newest first.</div>`;
-    return;
-  }
-  const order = [...groups.entries()].sort((a, b) => (b[1][0].modified || '').localeCompare(a[1][0].modified || ''));
   let html = '';
-  for (const [show, items] of order) {
-    html += `<div class="group-head"><h2>${esc(show)}</h2><span class="count">${items.length} ${items.length === 1 ? 'file' : 'files'}</span></div>`;
-    for (const it of items) {
-      const meta = (await DB.get('meta', it.id)) || {};
-      const S = fileState(it, meta);
-      const chips = [];
-      if (outbox.has(it.id)) chips.push('<span class="chip wait">Waiting to send</span>');
-      if (S.fresh) chips.push('<span class="chip sent">New version</span>');
-      if (meta.inkCount && !inkSent(meta)) chips.push(`<span class="chip unsent">${meta.inkCount} marks not sent</span>`);
-      if (cachedIds.has(it.id)) chips.push('<span class="chip">On this pad</span>');
-      const track = (S.sent || S.got || S.fixed) ? `<div class="track">
-          <span class="${S.sent ? 'on' : ''}">Sent${S.sent ? ' ' + esc(fmtDate(S.sent)) : ''}</span>
-          <span class="${S.got ? 'on' : ''}">Notes received${S.got ? ' ' + esc(fmtDate(S.got)) : ''}</span>
-          <span class="${S.fixed ? 'on' : ''}">Fixed${S.fixed ? ' ' + esc(fmtDate(S.fixed)) : ''}</span></div>` : '';
-      html += `<button class="item" data-id="${esc(it.id)}" type="button">
-        <span class="pdf ${meta.inkCount ? 'has-ink' : ''} ${it.paper ? 'paper' : ''}"></span>
-        <span class="main"><div class="name">${esc(it.name.replace(/\.pdf$/i, ''))}</div>
-        <div class="meta">${esc(fmtDate(it.modified))} · ${esc(fmtSize(it.size))}</div>
-        ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}${track}</span></button>`;
-    }
+  if (H.tab === 'review') {
+    const special = H.items.filter((x) => x.special);
+    if (!special.length) { if (gen !== listGen) return; list.innerHTML = `<div class="empty"><b>No special requests.</b><br>Show drawings are in Shows, one folder per show. A file sent to you as a special request shows up here.</div>`; return; }
+    html += `<div class="group-head"><h2>Special requests</h2><span class="count">${special.length} ${special.length === 1 ? 'file' : 'files'}</span></div>`;
+    for (const it of special) html += await itemHtml(it, outbox, cachedIds, { show: true });
+    if (gen === listGen) list.innerHTML = html; return;
   }
+  // Shows: every show in calendar order; its drawings sent for review (newest revision only, PM pack first then area by area),
+  // a meeting-notes page, one general-notes page, and EP's Drive folder for the show, browsed live (Renaldo 21 Dec 2026: "it should mirror")
+  if (!H.shows.length) { list.innerHTML = `<div class="empty"><b>No shows yet.</b><br>Shows come from EP and from Drive &gt; Tryfer Pad &gt; 1 TO REVIEW.</div>`; return; }
+  const vis = H.shows.filter((s) => s.when !== 2), past = H.shows.filter((s) => s.when === 2);
+  if (!H.shows.some((s) => s.key === H.show)) H.show = (H.shows.find((s) => s.when <= 1) || H.shows[0]).key;
+  const S = H.shows.find((s) => s.key === H.show);
+  const chip = (s) => `<button class="folder ${s.key === H.show ? 'on' : ''} ${s.when === 2 ? 'past' : ''}" data-show="${esc(s.key)}" type="button"><span class="fico"></span><span class="fname">${esc(s.key)}</span>${s.date ? `<span class="fd">${esc(dshort(s.date))}</span>` : ''}<span class="fn">${s.current.length || ''}</span></button>`;
+  html += '<div class="folders">' + vis.map(chip).join('')
+    + (past.length ? `<button id="pasttoggle" class="folder pastbtn" type="button"><span class="fname">${H.showPast ? 'Hide past shows' : 'Past shows'}</span><span class="fn">${past.length}</span></button>` : '')
+    + (H.showPast ? past.map(chip).join('') : '') + '</div>';
+  const mine = [], oldMine = [], cut = new Date(Date.now() - 2 * 864e5).toISOString(); // his notes: sent more than 2 days ago go under Old (the general page stays)
+  for (const p of H.paper.filter((x) => keyOf(x.show) === S.key)) { const m = (await DB.get('meta', p.id)) || {}; (!p.general && m.sentDone && m.sentDone < cut && inkSent(m) ? oldMine : mine).push(p); }
+  const keepOld = [], restOld = []; // an old revision with marks not sent yet stays on the list until they are sent
+  for (const it of S.old) { const m = (await DB.get('meta', it.id)) || {}; (m.inkCount && !inkSent(m) ? keepOld : restOld).push(it); }
+  const when = [S.date && dshort(S.date), S.end && S.end !== S.date ? dshort(S.end) : ''].filter(Boolean).join(' – ');
+  html += `<div class="group-head"><h2>${esc(S.key)}</h2><span class="count">${esc(when || (S.ep ? S.ep.status : ''))}</span></div>
+    <div class="shownotes"><button class="planbtn" data-note="meet" type="button">Meeting notes</button><button class="planbtn" data-note="gen" type="button">General notes</button></div>`;
+  const sentN = S.current.length + keepOld.length;
+  if (sentN || mine.length) {
+    html += `<div class="sub-head">Sent for review<span>${sentN} ${sentN === 1 ? 'drawing' : 'drawings'}${mine.length ? ` · ${mine.length} ${mine.length === 1 ? 'note' : 'notes'}` : ''}</span></div>`;
+    for (const it of S.current) html += await itemHtml(it, outbox, cachedIds);
+    for (const it of keepOld) html += await itemHtml(it, outbox, cachedIds);
+    for (const it of mine) html += await itemHtml(it, outbox, cachedIds);
+  }
+  const olds = [...restOld, ...oldMine];
+  if (olds.length) {
+    html += `<button id="oldtoggle" class="oldtoggle" type="button">${H.openOld ? 'Hide' : 'Show'} old (${olds.length})</button>`;
+    if (H.openOld) for (const it of olds) html += await itemHtml(it, outbox, cachedIds);
+  }
+  html += S.ep?.folder ? `<div class="sub-head">Show folder<span>Drive, as EP made it</span></div><div id="mirror" class="mirror"><div class="empty">Opening the show folder.</div></div>`
+    : `<div class="ep-none">${/^(MEETINGS|pad test)$/i.test(S.key) ? '' : 'EP has no Drive folder for this show.'}</div>`;
+  if (gen !== listGen) return;
   list.innerHTML = html;
+  if (S.ep?.folder) Mirror.render(S, gen, outbox, cachedIds);
 }
-
+/** EP's Drive folder for a show, browsed live from Drive (read only): folders, PDFs, Google Docs/Sheets/Slides and pictures open in the pen view */
+const Mirror = (() => {
+  const cache = new Map(); let path = [], pathShow = '';
+  const OPEN = /^(application\/pdf|image\/(jpeg|png)|application\/vnd\.google-apps\.(document|spreadsheet|presentation|drawing))$/;
+  const kind = (f) => (f.mimeType === 'application/vnd.google-apps.folder' ? 'dir' : OPEN.test(f.mimeType) ? 'open' : 'other');
+  const nat = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  async function list(id) {
+    if (cache.has(id) && Date.now() - cache.get(id).at < 5 * 60000) return cache.get(id).files;
+    let files;
+    try { files = await Drive.children(id); DB.put('kv', 'mirror:' + id, files).catch(() => {}); }
+    catch (e) { files = await DB.get('kv', 'mirror:' + id); if (!files) throw e; }
+    cache.set(id, { files, at: Date.now() }); return files;
+  }
+  function asItem(f, S) {
+    const g = f.mimeType.startsWith('application/vnd.google-apps.');
+    return { id: f.id, name: /\.pdf$/i.test(f.name) ? f.name : f.name + '.pdf', size: +f.size || 0, modified: f.modifiedTime, md5: f.md5Checksum || (g ? f.modifiedTime : ''),
+      ap: {}, show: S.key, mirror: true, mime: f.mimeType, where: path.map((p) => p.name).join(' / ') };
+  }
+  async function render(S, gen, outbox, cachedIds) {
+    if (pathShow !== S.key) { path = [{ id: S.ep.folder, name: S.ep.folderName || S.key }]; pathShow = S.key; }
+    const here = path[path.length - 1];
+    let files;
+    try { files = await list(here.id); }
+    catch (e) { if (gen === listGen && $('mirror')) $('mirror').innerHTML = `<div class="empty">${esc(e instanceof NeedSignIn ? 'Google is not connected on this pad' : e.message)}</div>`; return; }
+    if (gen !== listGen || !$('mirror')) return;
+    files = files.filter((f) => !/^(\.|~\$|_claude)/i.test(f.name)); // our own working folders stay off his pad
+    const dirs = files.filter((f) => kind(f) === 'dir').sort((a, b) => (a.name[0] === '_') - (b.name[0] === '_') || nat(a, b)), docs = files.filter((f) => kind(f) !== 'dir').sort(nat);
+    let html = `<div class="crumbs">${path.map((p, i) => `<button class="crumb ${i === path.length - 1 ? 'on' : ''}" data-crumb="${i}" type="button">${esc(i ? p.name : 'Show folder')}</button>`).join('<span class="sep">›</span>')}</div>`;
+    for (const d of dirs) html += `<button class="mdir" data-dir="${esc(d.id)}" data-n="${esc(d.name)}" type="button"><span class="fico"></span><span class="fname">${esc(d.name)}</span></button>`;
+    for (const f of docs) {
+      if (kind(f) === 'open') { const it = asItem(f, S); H.mirror.set(it.id, it); html += await itemHtml(it, outbox, cachedIds); }
+      else html += `<div class="item mother"><span class="pdf"></span><span class="main"><div class="name">${esc(f.name)}</div><div class="meta">Opens on a computer${f.size ? ' · ' + esc(fmtSize(+f.size)) : ''}</div></span></div>`;
+    }
+    if (!dirs.length && !docs.length) html += '<div class="empty">This folder is empty.</div>';
+    if (gen === listGen && $('mirror')) $('mirror').innerHTML = html;
+  }
+  function into(id, name) { path.push({ id, name }); renderList(); }
+  function up(i) { path = path.slice(0, i + 1); renderList(); }
+  /** the file's bytes as a PDF: PDFs as they are, Google Docs/Sheets/Slides exported, pictures put on a page */
+  async function bytes(it) {
+    if (it.mime.startsWith('application/vnd.google-apps.')) return Drive.exportPdf(it.id);
+    const raw = await Drive.download(it.id);
+    if (!it.mime.startsWith('image/')) return raw;
+    const L = await import('./vendor/pdf-lib.esm.min.js'), pdf = await L.PDFDocument.create();
+    const img = it.mime === 'image/png' ? await pdf.embedPng(raw) : await pdf.embedJpg(raw);
+    const k = Math.min(1, 1600 / Math.max(img.width, img.height)), w = img.width * k, h = img.height * k;
+    pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+    return new Uint8Array(await pdf.save());
+  }
+  return { render, into, up, bytes };
+})();
 function needSignInHtml(e) {
   const why = e?.message === 'expired' ? 'The Google connection for this pad has ended.' : 'This pad is not connected to Google yet.';
   return `${why}<br><button id="signin" class="btn btn-send" type="button">Connect Google</button>`;
@@ -287,6 +445,8 @@ async function refresh() {
     $('refresh').disabled = true;
     await Drive.ensure();
     setStatus('');
+    H.calEvents = ((await DB.get('kv', 'cal')) || {}).events || [];
+    if (EpView.ago() > 5 * 60000) EpView.pull();
     const drive = await Drive.listReview(); H.items = withPaper(drive);
     await DB.put('kv', 'list', { items: drive, at: new Date().toISOString() });
     await renderList();
@@ -298,10 +458,35 @@ async function refresh() {
 }
 
 $('list').addEventListener('click', (e) => {
+  if (H.tab === 'shows' && e.target.closest('#pasttoggle')) { H.showPast = !H.showPast; renderList(); return; }
+  const f = H.tab === 'shows' && e.target.closest('.folder[data-show]');
+  if (f) { H.show = f.dataset.show; H.openOld = false; localStorage.setItem('tr.show', H.show); renderList(); $('list').scrollTop = 0; return; }
+  if (H.tab === 'shows') {
+    const d = e.target.closest('.mdir'); if (d) { Mirror.into(d.dataset.dir, d.dataset.n); return; }
+    const c = e.target.closest('.crumb'); if (c) { Mirror.up(+c.dataset.crumb); return; }
+    const n = e.target.closest('[data-note]');
+    if (n) {
+      if (n.dataset.note === 'meet') return newPaper('Meeting notes ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), H.show, { pages: 4 });
+      const g = H.paper.find((p) => p.general && keyOf(p.show) === H.show); // one running general-notes page per show
+      return g ? openItem(g) : newPaper('General notes', H.show, { general: true, pages: 8 });
+    }
+  }
+  if (e.target.closest('#oldtoggle')) { H.openOld = !H.openOld; renderList(); return; }
+  if (H.tab === 'cal' || H.tab === 'ep') return;
   const b = e.target.closest('.item'); if (!b) return;
-  const it = H.items.find((x) => x.id === b.dataset.id); if (it) openItem(it);
+  const it = findItem(b.dataset.id); if (it) openItem(it);
+});
+$('tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('.htab'); if (!b || b.dataset.view === H.tab) return;
+  H.tab = b.dataset.view; localStorage.setItem('tr.tab', H.tab); setTabs(); $('list').scrollTop = 0; renderList();
 });
 $('refresh').onclick = () => refresh();
+const WALL = 'https://renaldo.tail7c13ac.ts.net:10001/wall/';
+$('wall').onclick = () => {
+  window.open(WALL, '_blank', 'noopener');
+  const c = new AbortController(); setTimeout(() => c.abort(), 4000);
+  fetch(WALL, { mode: 'no-cors', cache: 'no-store', signal: c.signal }).catch(() => toast('The Fleet Wall needs Tailscale, and this device is not on it.', 5000));
+};
 let installEv = null; // Chrome offers the app for the home screen: one button, gone once it is there
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEv = e; $('install').hidden = false; });
 addEventListener('appinstalled', () => { installEv = null; $('install').hidden = true; toast('Tryfer Review is on the home screen.'); });
@@ -385,6 +570,7 @@ async function openItem(it) {
   try {
     V.ink = await loadInk(it); V.inkReady = true;
     if (gen !== V.gen) return;
+    DB.get('meta', it.id).then((m) => DB.put('meta', it.id, { ...(m || {}), openedAt: Date.now() })).catch(() => {});
     if (hasPack(it) && await openPack(it, gen)) { // light pictures on screen at once; the full drawing follows quietly (zoom detail, sending)
       V.pdfP = loadPdf(it, gen); V.pdfP.catch((e) => { if (gen === V.gen && !(e instanceof NeedSignIn)) console.warn('full drawing', e); });
       return;
@@ -409,7 +595,7 @@ async function loadPdf(it, gen) {
     try {
       if (!navigator.onLine) throw new Error('offline');
       if (!V.pack) $('loading-text').textContent = 'Downloading ' + fmtSize(it.size);
-      const bytes = await Drive.download(it.id);
+      const bytes = it.mirror ? await Mirror.bytes(it) : await Drive.download(it.id);
       rec = { bytes, md5: it.md5, name: it.name, at: Date.now() };
       await DB.put('files', it.id, rec);
     } catch (e) {
@@ -1266,7 +1452,7 @@ $('send').onclick = () => {
   commitNeat(); hidePops();
   const marked = V.pages.filter((pg) => hasInk(pg.i)).length, notes = Object.keys(V.ink.notes).length;
   $('send-summary').innerHTML = marked
-    ? `<b>${marked}</b> ${marked === 1 ? 'page has' : 'pages have'} marks${notes ? `, <b>${notes}</b> typed ${notes === 1 ? 'note' : 'notes'}` : ''}.<br>It goes back as <b>${esc(V.item.name)}</b>.`
+    ? `<b>${marked}</b> ${marked === 1 ? 'page has' : 'pages have'} marks${notes ? `, <b>${notes}</b> typed ${notes === 1 ? 'note' : 'notes'}` : ''}.<br>${V.item.mirror ? `It goes to <b>${esc(V.item.show)}</b> in EP as notes on <b>${esc(V.item.name)}</b>. The file in the show folder is not changed.` : `It goes back as <b>${esc(V.item.name)}</b>.`}`
     : 'There are no marks on this file yet. Send it anyway?';
   $('send-progress').hidden = true; $('send-go').disabled = false; $('send-cancel').disabled = false;
   $('sendsheet').hidden = false;
@@ -1284,6 +1470,7 @@ $('send-go').onclick = async () => {
     const bytes = await flatten();
     const job = { id: item.id, name: item.name, bytes, at: new Date().toISOString(), inkAt };
     if (item.paper) { prog.textContent = 'Reading your writing for EP'; job.paper = { show: item.show, heading: item.heading || '' }; job.text = await paperText(item, bytes); }
+    else if (item.mirror) { const t = item.name.replace(/\.pdf$/i, ''); job.name = 'NOTES - ' + item.name; job.paper = { show: item.show, heading: ((window.__trTestHead ? 'PAD TEST ' : '') + 'Notes on ' + t).slice(0, 100) }; job.text = mirrorText(item, job.paper.heading); }
     if (!saved) toast('Sending a copy now - the pad storage is full.', 5000);
     await DB.put('outbox', job.id, job);
     if (!navigator.onLine) { prog.textContent = 'Offline - it sends by itself when the wifi is back'; await sleep(1600); $('sendsheet').hidden = true; return; }
@@ -1439,8 +1626,7 @@ function addNotesPage(pdf, L, font, bold, notes) {
 /* ---------------------------------------------------------------- paper: a new blank lined note for a show or a meeting */
 let paperFor = '';
 $('newnote').onclick = () => {
-  const shows = [...new Set(H.items.filter((x) => !x.paper && x.show).map((x) => x.show))];
-  const opts = [...shows, 'MEETINGS'];
+  const opts = [...H.shows.filter((s) => s.when <= 1).map((s) => s.key), 'MEETINGS'];
   if (!opts.includes(paperFor)) paperFor = '';
   $('paper-for').innerHTML = opts.map((o) => `<button type="button" data-for="${esc(o)}" class="${o === paperFor ? 'on' : ''}">${esc(o)}</button>`).join('');
   $('paper-head').value = ''; $('papersheet').hidden = false;
@@ -1452,13 +1638,18 @@ $('paper-go').onclick = async () => {
   if (!paperFor) { toast('Pick a show or Meetings first', 2200); return; }
   const heading = toLatin($('paper-head').value).replace(/\s+/g, ' ').trim() || (paperFor === 'MEETINGS' ? 'Meeting' : 'Note');
   $('paper-head').blur();
-  const bytes = await makePaper(heading, paperFor), d = new Date(), id = 'paper-' + d.getTime();
-  const name = `${d.toISOString().slice(0, 10)} NOTE - ${paperFor} - ${heading}`.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 120) + '.pdf';
-  const it = { id, name, show: paperFor, heading, modified: d.toISOString(), size: bytes.byteLength, md5: '', paper: true };
-  await DB.put('files', id, { bytes, md5: '', name, at: Date.now() });
-  H.paper.unshift(it); await DB.put('kv', 'paper', { items: H.paper }); H.items = withPaper(H.items);
-  $('papersheet').hidden = true; openItem(it);
+  $('papersheet').hidden = true; newPaper(heading, paperFor);
 };
+/** a new pen page for a show or MEETINGS; Send puts it in 2 MY NOTES BACK/<show>/ where MSI and EP padNotesIntake pick it up */
+window.__trTestPaper = (show) => newPaper('PAD TEST ' + new Date().toISOString().slice(11, 16), String(show)); // pad test only: always a PAD TEST page, EP skips those
+async function newPaper(heading, show, extra = {}) {
+  const bytes = await makePaper(heading, show, extra.pages || 3), d = new Date(), id = 'paper-' + d.getTime();
+  const name = `${d.toISOString().slice(0, 10)} NOTE - ${show} - ${heading}`.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 120) + '.pdf';
+  const it = { id, name, show, heading, modified: d.toISOString(), size: bytes.byteLength, md5: '', paper: true, ...extra };
+  await DB.put('files', id, { bytes, md5: '', name, at: Date.now() });
+  H.paper.unshift(it); await DB.put('kv', 'paper', { items: H.paper }); H.items = withPaper(H.drive || []);
+  openItem(it);
+}
 async function makePaper(heading, show, nPages = 3) {
   const L = await import('./vendor/pdf-lib.esm.min.js');
   const pdf = await L.PDFDocument.create();
@@ -1486,6 +1677,15 @@ async function makePaper(heading, show, nPages = 3) {
 }
 /** the text twin EP reads: heading, show, date, his typed notes, then the writing read off each written page.
  *  Plain notes only - nothing in it is a to-do unless he ticked a box ("[x]") or typed one. */
+/** the text twin for notes on a show-folder file: where the file is, which pages carry marks, his typed lines */
+function mirrorText(item, heading) {
+  const out = [`heading: ${heading}`, `show: ${item.show}`, `date: ${ymdL(new Date())}`, '', `File: ${item.where} / ${item.name.replace(/\.pdf$/i, '')}`];
+  const marked = V.pages.filter((pg) => V.ink.pages[pg.i]?.length).map((pg) => pg.label || pg.i + 1);
+  if (marked.length) out.push(`Pen marks on page ${marked.join(', ')} - see the PDF.`);
+  const typed = Object.keys(V.ink.notes).sort((a, b) => a - b).map((k) => V.ink.notes[k]).filter(Boolean).join('\n');
+  out.push(...toLatin(typed).replace(/☐/g, '[ ]').replace(/☑/g, '[x]').replace(/•/g, '-').split('\n').filter((l) => l.trim()));
+  return out.join('\n') + '\n';
+}
 async function paperText(item, flatBytes) {
   const d = new Date(item.modified), ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const out = [`heading: ${item.heading || ''}`, `show: ${item.show}`, `date: ${ymd}`, ''];
@@ -1591,7 +1791,7 @@ const Idle = (() => {
   async function pull() {
     try { if (navigator.onLine) { await Drive.ensure(); const drive = await Drive.listReview(); H.items = withPaper(drive); await DB.put('kv', 'list', { items: drive, at: new Date().toISOString() }); flushOutbox(); } } catch {}
     try {
-      if (navigator.onLine) { const events = await Drive.calendar(DAYS); await DB.put('kv', 'cal', { events, at: new Date().toISOString() }); }
+      if (navigator.onLine) { const events = await Drive.calendar(14); await DB.put('kv', 'cal', { events, at: new Date().toISOString() }); if (H.tab === 'cal' && !V.open && !on) renderList(); }
     } catch (e) {
       const old = (await DB.get('kv', 'cal')) || {};
       if (e instanceof NeedCalendar || e instanceof NeedSignIn) { if (!old.events) await DB.put('kv', 'cal', { why: e.message }); }
@@ -1618,11 +1818,156 @@ const Idle = (() => {
   return { show, hide, get on() { return on; } };
 })();
 
+
+/* ---------------------------------------------------------------- calendar tab: day / week, a pen page to plan a day or a show */
+// Renaldo 21 Dec 2026: "review should be a tab but i should also be able to have like a ep and calender view to make notes and plan".
+// Built on the idle calendar (same Google calendars, same saved copy). A plan page goes back through 2 MY NOTES BACK -> MSI ->
+// EP padNotesIntake: a show's plan lands in that show's EP notes, a day plan in MEETINGS (one EP Inbox item). Nothing here writes to the calendar.
+const Plan = (() => {
+  let mode = ls0('tr.calmode', 'week'), day = 0, pulling = false, pulledAt = 0;
+  const tfmt = (d) => d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const dayKey = (d) => d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+  const evDate = (s) => (/^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(s + 'T00:00:00') : new Date(s));
+  const dayAt = (k) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + k); return d; };
+  const long = (d) => d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+  const short = (d) => d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  /** the show an event belongs to: a show folder name in its title (Pad Test never) */
+  function showOf(title) {
+    const t = normN(title);
+    const s = H.shows.find((x) => x.key !== 'MEETINGS' && !/^pad test$/i.test(x.key) && [x.key, x.pad].some((n) => n && t.includes(normN(n))));
+    return s ? s.key : '';
+  }
+  function byDay(events) {
+    const m = new Map();
+    for (const e of events || []) {
+      const s = evDate(e.start), en = evDate(e.end);
+      for (let d = new Date(s.getFullYear(), s.getMonth(), s.getDate()); d < en || dayKey(d) === dayKey(s); d.setDate(d.getDate() + 1)) {
+        const k = dayKey(d); if (!m.has(k)) m.set(k, []); m.get(k).push(e); if (!e.allDay) break;
+      }
+    }
+    return m;
+  }
+  function evHtml(e, k, i) {
+    const s = evDate(e.start), en = evDate(e.end), now = new Date(), show = showOf(e.title);
+    const past = !e.allDay && en < now, live = !e.allDay && s <= now && en > now;
+    return `<button class="cev ${past ? 'past' : ''} ${live ? 'now' : ''}" data-plan="ev" data-k="${k}" data-i="${i}" type="button">
+      <span class="ev-t">${esc(e.allDay ? 'All day' : tfmt(s) + '–' + tfmt(en))}</span>
+      <span class="ev-x"><b>${esc(e.title)}</b>${e.where ? `<i>${esc(e.where)}</i>` : ''}</span>
+      <span class="cev-go">${show ? esc(show) + ' plan' : 'Plan'}</span></button>`;
+  }
+  async function render() {
+    setTabs();
+    const cal = (await DB.get('kv', 'cal')) || {}, m = byDay(cal.events), list = $('list');
+    if (H.tab !== 'cal') return;
+    if (Date.now() - pulledAt > 5 * 60000) pull();
+    let html = `<div class="calbar"><div class="seg"><button data-plan="mode" data-m="day" class="${mode === 'day' ? 'on' : ''}" type="button">Day</button><button data-plan="mode" data-m="week" class="${mode === 'week' ? 'on' : ''}" type="button">Week</button></div>`;
+    if (mode === 'day') html += `<div class="calnav"><button data-plan="prev" type="button" ${day <= 0 ? 'disabled' : ''} aria-label="Day before">&#8249;</button><span>${esc(day === 0 ? 'Today' : day === 1 ? 'Tomorrow' : short(dayAt(day)))}</span><button data-plan="next" type="button" ${day >= 13 ? 'disabled' : ''} aria-label="Next day">&#8250;</button></div>`;
+    html += '</div>';
+    if (!cal.events) {
+      html += `<div class="empty"><b>The calendar is not on this pad yet.</b><br>${cal.why === 'off' ? 'The calendar is switched off in the Tryfer Google project.' : 'It loads with wifi once Google is connected.'}</div>`;
+      list.innerHTML = html; return;
+    }
+    if (mode === 'day') {
+      const d = dayAt(day), evs = m.get(dayKey(d)) || [];
+      html += `<div class="group-head"><h2>${esc(long(d))}</h2><span class="count">${evs.length ? evs.length + ' in the calendar' : 'free'}</span></div>`;
+      html += `<button class="planbtn" data-plan="day" data-k="${day}" type="button">Write a plan for ${esc(day === 0 ? 'today' : short(d))}</button>`;
+      html += evs.map((e, i) => evHtml(e, day, i)).join('') || '<div class="empty">Nothing in the calendar.</div>';
+    } else {
+      for (let k = 0; k < 7; k++) {
+        const d = dayAt(k), evs = m.get(dayKey(d)) || [];
+        html += `<div class="wday ${k === 0 ? 'today' : ''}"><button class="wday-h" data-plan="open" data-k="${k}" type="button"><b>${esc(k === 0 ? 'Today' : d.toLocaleDateString('en-GB', { weekday: 'long' }))}</b><span>${esc(d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))}</span></button>
+          <div class="wday-ev">${evs.length ? evs.slice(0, 4).map((e, i) => evHtml(e, k, i)).join('') + (evs.length > 4 ? `<button class="cev more" data-plan="open" data-k="${k}" type="button">+${evs.length - 4} more</button>` : '') : '<div class="cev free">Free</div>'}</div>
+          <button class="wday-plan" data-plan="day" data-k="${k}" type="button">Plan</button></div>`;
+      }
+    }
+    html += `<div class="idle-upd calupd">Calendar ${esc(cal.at ? 'updated ' + tfmt(new Date(cal.at)) : '')}${cal.err ? ' · ' + esc(cal.err) : ''}. A plan page goes back with Send notes: a show plan into that show's EP notes, a day plan into EP as one note.</div>`;
+    list.innerHTML = html;
+  }
+  async function pull() {
+    if (pulling || !navigator.onLine) return; pulling = true; pulledAt = Date.now();
+    try { const events = await Drive.calendar(14); await DB.put('kv', 'cal', { events, at: new Date().toISOString() }); if (H.tab === 'cal' && !V.open) render(); }
+    catch (e) {
+      const old = (await DB.get('kv', 'cal')) || {};
+      if (e instanceof NeedCalendar || e instanceof NeedSignIn) { if (!old.events) { await DB.put('kv', 'cal', { why: e.message }); if (H.tab === 'cal' && !V.open) render(); } }
+    } finally { pulling = false; }
+  }
+  $('list').addEventListener('click', async (e) => {
+    if (H.tab !== 'cal') return;
+    const b = e.target.closest('[data-plan]'); if (!b) return;
+    const a = b.dataset.plan;
+    if (a === 'mode') { mode = b.dataset.m; localStorage.setItem('tr.calmode', mode); if (mode === 'day') day = 0; return render(); }
+    if (a === 'prev') { day = Math.max(0, day - 1); return render(); }
+    if (a === 'next') { day = Math.min(13, day + 1); return render(); }
+    if (a === 'open') { mode = 'day'; day = +b.dataset.k; localStorage.setItem('tr.calmode', mode); render(); $('list').scrollTop = 0; return; }
+    const d = dayAt(+b.dataset.k);
+    if (a === 'day') return newPaper('Plan ' + short(d), 'MEETINGS', { planDay: ymdL(d) });
+    if (a === 'ev') {
+      const cal = (await DB.get('kv', 'cal')) || {}, ev = (byDay(cal.events).get(dayKey(d)) || [])[+b.dataset.i]; if (!ev) return;
+      const show = showOf(ev.title);
+      return newPaper(toLatin(`Plan ${short(d)} - ${ev.title}`).replace(/\s+/g, ' ').slice(0, 70), show || 'MEETINGS', { planDay: ymdL(d) });
+    }
+  });
+  return { render, pull };
+})();
+
+
+/* ---------------------------------------------------------------- EP tab: each live show's to-dos and notes, read only */
+// EP stays frozen: tools/epsnap.py on the Surface copies EP's live shows (no money) into Drive "Tryfer Pad/_ep/ep-snapshot.json"
+// every 5 min. Nothing here ticks or changes EP. "Pen note for EP" makes a lined page; Send puts it in
+// 2 MY NOTES BACK/<EP project name>/ and EP padNotesIntake adds it to that show's notes (exact project name match).
+const EpView = (() => {
+  let sel = ls0('tr.epshow', ''), pulling = false, pulledAt = 0, err = '';
+  const dfmt = (s) => { if (!s) return ''; const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00' : s); return isNaN(d) ? s : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); };
+  async function pull() {
+    if (pulling || !navigator.onLine) return; pulling = true; pulledAt = Date.now();
+    try {
+      const F = await Drive.folders();
+      if (!F.ep) { F.ep = await Drive.folder('_ep', F.root); if (F.ep) await DB.put('kv', 'folders', F); }
+      if (!F.ep) throw new Error('The EP copy is not in Drive yet.');
+      const f = (await Drive.json('/files?q=' + Drive.q(`name='ep-snapshot.json' and '${F.ep}' in parents and trashed=false`) + '&fields=files(id,modifiedTime)')).files?.[0];
+      if (!f) throw new Error('The EP copy is not in Drive yet.');
+      const snap = await (await Drive.fetch(DRIVE + '/files/' + f.id + '?alt=media')).json();
+      await DB.put('kv', 'ep', snap); err = '';
+      if (JSON.stringify(snap.folders || []) !== JSON.stringify(H.epFolders)) { H.epFolders = snap.folders || []; H.items = withPaper(H.drive || []); if (H.tab === 'shows' && !V.open) renderList(); }
+    } catch (e) { err = e instanceof NeedSignIn ? 'Google is not connected on this pad' : e.message; }
+    finally { pulling = false; if (H.tab === 'ep' && !V.open) render(); }
+  }
+  async function render() {
+    setTabs();
+    const snap = await DB.get('kv', 'ep'), list = $('list');
+    if (H.tab !== 'ep') return;
+    if (Date.now() - pulledAt > 5 * 60000) pull();
+    if (!snap?.shows?.length) { list.innerHTML = `<div class="empty"><b>${pulling ? 'Loading EP.' : 'EP is not on this pad yet.'}</b><br>${esc(err || 'It loads with wifi.')}</div>`; return; }
+    if (!snap.shows.some((s) => s.name === sel)) sel = snap.shows[0].name;
+    const S = snap.shows.find((s) => s.name === sel);
+    let html = '<div class="folders sm">' + snap.shows.map((s) => `<button class="folder ${s.name === sel ? 'on' : ''}" data-ep="show" data-n="${esc(s.name)}" type="button"><span class="fico"></span><span class="fname">${esc(s.name)}</span><span class="fn">${(s.todos || []).length || ''}</span></button>`).join('') + '</div>';
+    const when = [dfmt(S.showDate), S.showEndDate && S.showEndDate !== S.showDate ? dfmt(S.showEndDate) : ''].filter(Boolean).join(' – ');
+    html += `<div class="group-head"><h2>${esc(S.name)}</h2><span class="count">${esc(S.status)}</span></div>
+      <div class="ep-meta">${[when, S.venue, S.client].filter(Boolean).map(esc).join(' · ')}</div>
+      <button class="planbtn" data-ep="note" type="button">Pen note for EP</button>`;
+    const todos = S.todos || [];
+    html += `<div class="ep-h">To-dos <span>${todos.length}</span></div>`;
+    html += todos.length ? todos.map((t) => `<div class="ep-todo"><span class="box"></span><span class="tx">${esc(t.text)}</span>${t.due ? `<span class="due">${esc(dfmt(t.due))}</span>` : ''}</div>`).join('') : '<div class="ep-none">No open to-dos.</div>';
+    html += `<div class="ep-h">Notes</div>`;
+    html += S.notes ? `${S.notesCut ? '<div class="ep-none">Newest part - the rest is in EP.</div>' : ''}<div class="ep-notes">${esc(S.notes)}</div>` : '<div class="ep-none">No notes yet.</div>';
+    html += `<div class="idle-upd calupd">Read only - tick and change things in EP. EP copy from ${esc(snap.at ? fmtDate(snap.at) : '')}${err ? ' · ' + esc(err) : ''}.</div>`;
+    list.innerHTML = html;
+  }
+  $('list').addEventListener('click', (e) => {
+    if (H.tab !== 'ep') return;
+    const b = e.target.closest('[data-ep]'); if (!b) return;
+    if (b.dataset.ep === 'show') { sel = b.dataset.n; localStorage.setItem('tr.epshow', sel); render(); $('list').scrollTop = 0; return; }
+    if (b.dataset.ep === 'note') newPaper('EP note ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), sel, { ep: true });
+  });
+  return { render, pull, ago: () => Date.now() - pulledAt };
+})();
+
 /* ---------------------------------------------------------------- start */
 (async () => {
   readPairFromHash();
   setNet();
   const cached = await DB.get('kv', 'list'); H.paper = (await DB.get('kv', 'paper'))?.items || [];
+  H.epFolders = (await DB.get('kv', 'ep'))?.folders || []; H.calEvents = ((await DB.get('kv', 'cal')) || {}).events || [];
   if (cached || H.paper.length) { H.items = withPaper(cached?.items || []); await renderList(); }
   else $('list').innerHTML = '<div class="empty">Loading the review list.</div>';
   refresh();

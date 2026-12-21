@@ -29,8 +29,15 @@
       <button id="newnote" class="btn btn-send" type="button">New note</button>
       <button id="today" class="btn btn-ghost" type="button">Today</button>
       <button id="refresh" class="btn btn-ghost" type="button">Refresh</button>
+      <button id="wall" class="btn btn-ghost" type="button">Fleet Wall</button>
     </div>
   </header>
+  <nav id="tabs" class="hometabs" aria-label="Views">
+    <button class="htab on" data-view="shows" type="button">Shows</button>
+    <button class="htab" data-view="review" type="button">Review <span id="tab-review-n" class="tabn" hidden></span></button>
+    <button class="htab" data-view="cal" type="button">Calendar</button>
+    <button class="htab" data-view="ep" type="button">EP</button>
+  </nav>
   <button id="install" class="btn install-strip" type="button" hidden>Add Tryfer Review to the home screen</button>
   <div id="status" class="status" hidden></div>
   <main id="list" class="list"></main>

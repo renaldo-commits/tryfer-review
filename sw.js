@@ -1,18 +1,21 @@
 // Tryfer Review offline shell. Bump VERSION on every release (one version = one set of files).
-const VERSION = 'tr-v25';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'neat.js', 'config.js', 'manifest.webmanifest',
+const VERSION = 'tr-v26';
+// one cache per install scope, so the test copy (/next/) and the live app never delete each other's files
+const SCOPE = self.registration.scope, CACHE = VERSION + '|' + SCOPE;
+const mine = (k) => k.endsWith('|' + SCOPE) || (!k.includes('|') && !SCOPE.includes('/next/'));
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'neat.js', 'filing.js', 'config.js', 'manifest.webmanifest',
   'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/pdf-lib.esm.min.js',
   'fonts/barlow-latin-500-normal.woff2', 'fonts/barlow-latin-600-normal.woff2',
   'fonts/barlow-condensed-latin-500-normal.woff2', 'fonts/barlow-condensed-latin-600-normal.woff2', 'fonts/barlow-condensed-latin-700-normal.woff2',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
-self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
-self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
+self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
+self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && mine(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.endsWith('/__devtoken')) return; // Drive and Google sign-in go straight to the network
   // network first (a new version shows at once, all files from one version), the saved copy when there is no wifi
   e.respondWith((async () => {
-    const c = await caches.open(VERSION);
+    const c = await caches.open(CACHE);
     try {
       const r = await fetch(e.request, { cache: 'no-cache' }); // fails at once when the wifi is gone
       if (r.ok && (SHELL.some((f) => u.pathname.endsWith('/' + f.replace('./', ''))) || u.pathname.includes('/vendor/'))) c.put(e.request, r.clone());
