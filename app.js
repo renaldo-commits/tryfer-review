@@ -586,7 +586,7 @@ const countInk = (ink) => { let n = 0; for (const k in ink.pages) n += ink.pages
 
 async function openItem(it) {
   history.pushState({ v: 1 }, '');
-  $('home').hidden = true; $('viewer').hidden = false;
+  $('home').hidden = true; $('viewer').hidden = false; $('fsnap').hidden = true; // the drawing has Snap on its pen rail
   $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.diary ? 'Diary - ' + it.show : it.show;
   $('send').textContent = it.diary ? 'Save' : 'Send notes'; $('del').hidden = !canDelete(it);
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
@@ -692,7 +692,7 @@ function closeViewer() {
   if (!V.open) return;
   if (sending) { history.pushState({ v: 1 }, ''); toast('Sending - one moment, then Back.'); return; }
   commitNeat();
-  V.open = false; V.gen++;
+  V.open = false; V.gen++; $('fsnap').hidden = false;
   const saved = saveInkNow();
   for (const pg of V.pages) { pg.task?.cancel?.(); pg.dtask?.cancel?.(); }
   V.doc?.destroy(); V.doc = null; V.pages = []; V.pack = null; V.head = null; pagesEl.innerHTML = '';
@@ -1366,7 +1366,8 @@ const Snap = (() => {
   const layer = $('snaplayer'), rectEl = $('snaprect');
   let a = null, file = null, url = '';
   const on = (v) => { layer.hidden = !v; $('snap').classList.toggle('on', v); rectEl.hidden = true; a = null; };
-  $('snap').onclick = () => { hidePops(); if (!V.open || !V.pages.length) return; commitNeat(); on(layer.hidden); };
+  $('snap').onclick = () => start();
+  let label = '';
   const box = (e) => { const r = layer.getBoundingClientRect(); return { x: Math.min(a.x, e.clientX) - r.left, y: Math.min(a.y, e.clientY) - r.top, w: Math.abs(e.clientX - a.x), h: Math.abs(e.clientY - a.y) }; };
   layer.addEventListener('pointerdown', (e) => { layer.setPointerCapture(e.pointerId); a = { x: e.clientX, y: e.clientY, id: e.pointerId }; rectEl.hidden = false; Object.assign(rectEl.style, { left: '0', top: '0', width: '0', height: '0' }); });
   layer.addEventListener('pointermove', (e) => { if (!a || e.pointerId !== a.id) return; const b = box(e); Object.assign(rectEl.style, { left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px' }); });
@@ -1376,8 +1377,7 @@ const Snap = (() => {
     if (b.w < 24 || b.h < 24) { rectEl.hidden = true; toast('Drag a bigger box round the part you want.'); return; }
     on(false);
     try { file = await grab(lr.left + b.x, lr.top + b.y, b.w, b.h); } catch (err) { toast('Could not make the picture: ' + err.message); return; }
-    if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(file); $('snapimg').src = url;
-    $('snapsheet').hidden = false;
+    label = `${(V.item?.name || '').replace(/\.pdf$/i, '')} - sheet ${V.pages[V.cur]?.label || V.cur + 1}`; show();
   });
   layer.addEventListener('pointercancel', () => { a = null; rectEl.hidden = true; });
   /** paint what is on screen inside the box: page pictures / pdf canvases, then his ink on top */
@@ -1400,18 +1400,101 @@ const Snap = (() => {
     const safe = (V.item?.name || 'drawing').replace(/\.pdf$/i, '').replace(/[^\w .-]+/g, ' ').trim().slice(0, 60);
     return new File([blob], `${safe} - sheet ${pgName}.png`.replace(/\s+/g, ' '), { type: 'image/png' });
   }
+  function show() { if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(file); $('snapimg').src = url; $('snapsheet').hidden = false; }
+  /** Snap from anywhere (Renaldo 21 Dec 2026: "i need it always all views all docs"): an open drawing uses the drawing
+   *  snap above; every other screen draws a picture of what is on the screen */
+  function start() {
+    if (!$('snapsheet').hidden) return;
+    if (V.open && V.pages.length) { hidePops(); commitNeat(); on(layer.hidden); return; }
+    gOn(gl.hidden);
+  }
+  const gl = $('gsnap'), gr = $('gsnaprect'); let ga = null;
+  const gOn = (v) => { gl.hidden = !v; gr.hidden = true; ga = null; $('fsnap').classList.toggle('on', v); };
+  gl.addEventListener('pointerdown', (e) => { gl.setPointerCapture(e.pointerId); ga = { x: e.clientX, y: e.clientY, id: e.pointerId }; gr.hidden = false; Object.assign(gr.style, { left: e.clientX + 'px', top: e.clientY + 'px', width: '0', height: '0' }); });
+  gl.addEventListener('pointermove', (e) => { if (!ga || e.pointerId !== ga.id) return; Object.assign(gr.style, { left: Math.min(ga.x, e.clientX) + 'px', top: Math.min(ga.y, e.clientY) + 'px', width: Math.abs(e.clientX - ga.x) + 'px', height: Math.abs(e.clientY - ga.y) + 'px' }); });
+  gl.addEventListener('pointercancel', () => { ga = null; gr.hidden = true; });
+  gl.addEventListener('pointerup', async (e) => {
+    if (!ga || e.pointerId !== ga.id) return;
+    let b = { x: Math.min(ga.x, e.clientX), y: Math.min(ga.y, e.clientY), w: Math.abs(e.clientX - ga.x), h: Math.abs(e.clientY - ga.y) }; ga = null;
+    if (b.w < 24 || b.h < 24) b = { x: 0, y: 0, w: innerWidth, h: innerHeight }; // a tap = the whole screen
+    gOn(false);
+    try { file = await screenShot(b); } catch (err) { toast('Could not make the picture: ' + err.message); return; }
+    label = 'Tryfer Review - ' + ({ shows: 'Shows', review: 'Review', cal: 'Calendar', ep: 'EP', diary: 'Diary' }[H.tab] || '') + (H.tab === 'shows' && H.show ? ' - ' + H.show : ''); show();
+  });
+  let fontCss = null;
+  async function fonts() { // the app's own fonts, inlined so the picture looks like the screen
+    if (fontCss !== null) return fontCss;
+    let css = '';
+    for (const r of [...document.styleSheets].flatMap((s) => { try { return [...s.cssRules]; } catch { return []; } })) {
+      if (!(r instanceof CSSFontFaceRule)) continue;
+      const m = /url\(["']?([^"')]+)["']?\)/.exec(r.style.getPropertyValue('src')); if (!m) continue;
+      try {
+        const buf = new Uint8Array(await (await fetch(new URL(m[1], r.parentStyleSheet.href || location.href))).arrayBuffer());
+        let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        css += `@font-face{font-family:${r.style.getPropertyValue('font-family')};font-weight:${r.style.getPropertyValue('font-weight') || 'normal'};src:url(data:font/woff2;base64,${btoa(bin)}) format("woff2")}`;
+      } catch {}
+    }
+    return (fontCss = css);
+  }
+  /** a picture of the screen: the page copied with its looks into an SVG, drawn onto a canvas */
+  async function screenShot(b) {
+    const skip = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT']);
+    const copy = (src) => {
+      if (src.nodeType === 3) return document.createTextNode(src.nodeValue);
+      if (src.nodeType !== 1 || skip.has(src.tagName) || src.id === 'gsnap' || src.id === 'fsnap' || src.id === 'toast') return null;
+      const cs = getComputedStyle(src); if (cs.display === 'none') return null;
+      let el;
+      if (src.tagName === 'CANVAS') { el = document.createElement('img'); try { el.src = src.toDataURL(); } catch {} }
+      else if (src.tagName === 'IMG') { el = document.createElement('img'); try { const c = document.createElement('canvas'); c.width = src.naturalWidth; c.height = src.naturalHeight; c.getContext('2d').drawImage(src, 0, 0); el.src = c.toDataURL(); } catch { el.src = src.src; } }
+      else if (src.tagName === 'INPUT' || src.tagName === 'TEXTAREA') { el = document.createElement('div'); el.textContent = src.value || src.placeholder || ''; }
+      else if (src instanceof SVGElement) { el = src.cloneNode(true); }
+      else el = document.createElement(src.tagName === 'BUTTON' ? 'div' : src.tagName);
+      let st = ''; for (const p of cs) st += `${p}:${cs.getPropertyValue(p)};`;
+      el.setAttribute('style', st);
+      if (src instanceof SVGElement) return el;
+      if (src.tagName !== 'IMG' && src.tagName !== 'CANVAS' && src.tagName !== 'INPUT' && src.tagName !== 'TEXTAREA') {
+        let host = el;
+        if (src.scrollTop || src.scrollLeft) { host = document.createElement('div'); host.setAttribute('style', `transform:translate(${-src.scrollLeft}px,${-src.scrollTop}px)`); el.appendChild(host); }
+        for (const c of src.childNodes) { const k = copy(c); if (k) host.appendChild(k); }
+      }
+      return el;
+    };
+    const body = copy(document.body); body.style.margin = '0'; body.style.width = innerWidth + 'px'; body.style.height = innerHeight + 'px'; body.style.overflow = 'hidden';
+    const xml = new XMLSerializer().serializeToString(body);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${innerWidth}" height="${innerHeight}"><foreignObject x="0" y="0" width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml"><style>${await fonts()}</style>${xml}</div></foreignObject></svg>`;
+    const img = new Image(); img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg); await img.decode();
+    const d = Math.min(DPR() * 1.5, 4096 / Math.max(b.w, b.h));
+    const cv = document.createElement('canvas'); cv.width = Math.round(b.w * d); cv.height = Math.round(b.h * d);
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#1d2a35'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(img, b.x, b.y, b.w, b.h, 0, 0, cv.width, cv.height);
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png')); cv.width = 0;
+    if (!blob) throw new Error('the picture came out empty');
+    return new File([blob], 'Tryfer Review - ' + new Date().toLocaleString('en-GB').replace(/[/:,]/g, '-') + '.png', { type: 'image/png' });
+  }
+  $('fsnap').onclick = () => start();
+  // the pen's side button pressed twice quickly = Snap, on every screen (Renaldo: "or the pen when i double click")
+  let penBtnDown = false, lastPress = 0;
+  const penLog = (e, what) => { try { const l = JSON.parse(localStorage.getItem('tr.penlog') || '[]'); l.push([Date.now() % 1e7, what, e.type, e.button, e.buttons]); localStorage.setItem('tr.penlog', JSON.stringify(l.slice(-40))); } catch {} };
+  const press = (e) => { const t = Date.now(); penLog(e, 'press'); if (t - lastPress < 700) { lastPress = 0; start(); } else lastPress = t; };
+  for (const type of ['pointerdown', 'pointermove', 'pointerover', 'pointerup']) addEventListener(type, (e) => {
+    if (e.pointerType !== 'pen') return;
+    const side = !!(e.buttons & 2) || (type === 'pointerdown' && e.button === 2);
+    if (side && !penBtnDown) press(e);
+    penBtnDown = side;
+  }, true);
+  addEventListener('contextmenu', (e) => { if (e.pointerType === 'pen' || penBtnDown) { e.preventDefault(); penLog(e, 'ctx'); } }, true);
   const close = () => { $('snapsheet').hidden = true; };
   $('snap-cancel').onclick = close;
-  $('snap-again').onclick = () => { close(); on(true); };
+  $('snap-again').onclick = () => { close(); start(); };
   $('snap-go').onclick = async () => {
     if (!file) return;
-    const text = `${(V.item?.name || '').replace(/\.pdf$/i, '')} - sheet ${V.pages[V.cur]?.label || V.cur + 1}`;
+    const text = label;
     try {
       if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: text, text }); close(); return; }
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': file })]); close(); toast('Picture copied - paste it into Claude.', 4000);
     } catch (e) { if (e?.name !== 'AbortError') toast('Could not send: ' + e.message); }
   };
-  return { off: () => on(false) };
+  return { off: () => on(false), start };
 })();
 
 /* ---------------------------------------------------------------- sheets drawer */

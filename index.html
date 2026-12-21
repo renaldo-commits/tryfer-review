@@ -229,6 +229,8 @@
   <div class="idle-foot">Tap anywhere to go back</div>
 </section>
 
+<button id="fsnap" class="fsnap" type="button" aria-label="Snap the screen and send it to Claude"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M9 12h6M12 9v6"/></svg><span>Snap</span></button>
+<div id="gsnap" class="snaplayer gsnap" hidden><div id="gsnaprect" class="snaprect" hidden></div><div class="snaphint">Drag a box round what you want to ask Claude about - or tap once for the whole screen</div></div>
 <div id="toast" class="toast" hidden></div>
 <script type="module" src="app.js"></script>
 </body>

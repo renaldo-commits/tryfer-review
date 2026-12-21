@@ -1,5 +1,5 @@
 // Tryfer Review offline shell. Bump VERSION on every release (one version = one set of files).
-const VERSION = 'tr-v28';
+const VERSION = 'tr-v29';
 // one cache per install scope, so the test copy (/next/) and the live app never delete each other's files
 const SCOPE = self.registration.scope, CACHE = VERSION + '|' + SCOPE;
 const mine = (k) => k.endsWith('|' + SCOPE) || (!k.includes('|') && !SCOPE.includes('/next/'));
