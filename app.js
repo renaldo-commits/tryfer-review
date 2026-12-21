@@ -1,7 +1,7 @@
 // Tryfer Review - the review pad app. Drive "Tryfer Pad/1 TO REVIEW" in, pen notes back to "Tryfer Pad/2 MY NOTES BACK".
 import * as pdfjs from './vendor/pdf.min.mjs';
 import { CONFIG } from './config.js';
-import { smooth, recognize, straightenHL, neatGroup, plen } from './neat.js';
+import { smooth, smoothNeat, autoStraight, levelGroup, recognize, straightenHL, neatGroup, plen } from './neat.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 const PDF_OPTS = { standardFontDataUrl: './vendor/standard_fonts/', isEvalSupported: false };
@@ -150,6 +150,19 @@ const Drive = {
     return items;
   },
   async download(id) { return new Uint8Array(await (await this.fetch(DRIVE + '/files/' + id + '?alt=media')).arrayBuffer()); },
+  /** stream a file: onChunk(bytesSoFar, total) is called as the data arrives; returns all the bytes */
+  async stream(id, size, onChunk) {
+    const r = await this.fetch(DRIVE + '/files/' + id + '?alt=media');
+    if (!r.body?.getReader) { const b = new Uint8Array(await r.arrayBuffer()); onChunk?.(b, b.length); return b; }
+    let buf = new Uint8Array(size > 0 ? size : 1 << 20), n = 0;
+    const rd = r.body.getReader();
+    for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      if (n + value.length > buf.length) { const nb = new Uint8Array(Math.max(buf.length * 2, n + value.length)); nb.set(buf.subarray(0, n)); buf = nb; }
+      buf.set(value, n); n += value.length; onChunk?.(buf, n);
+    }
+    return buf.length === n ? buf : buf.slice(0, n);
+  },
   async upload(name, bytes, parent, props, mime = 'application/pdf') {
     const init = await this.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size', {
       method: 'POST',
@@ -225,7 +238,11 @@ function fileState(it, meta) {
 async function renderList() {
   const list = $('list');
   const cachedIds = new Set(await DB.keys('files'));
-  if (H.items.length) { const live = new Set(H.items.map((i) => i.id)); for (const k of cachedIds) if (!live.has(k) && !(V.open && V.item?.id === k)) { DB.del('files', k).catch(() => {}); cachedIds.delete(k); } }
+  if (H.items.length) {
+    const live = new Set(H.items.map((i) => i.id));
+    for (const k of [...cachedIds]) { const id = String(k).replace(/^pack:/, ''); if (!live.has(id) && !(V.open && V.item?.id === id)) { DB.del('files', k).catch(() => {}); cachedIds.delete(k); } }
+  }
+  for (const k of [...cachedIds]) if (String(k).startsWith('pack:')) cachedIds.add(String(k).slice(5));
   const outbox = new Set(await DB.keys('outbox'));
   const groups = new Map();
   for (const it of H.items) { if (!groups.has(it.show)) groups.set(it.show, []); groups.get(it.show).push(it); }
@@ -308,7 +325,7 @@ const ls = (k, d) => localStorage.getItem(k) ?? d;
 
 const V = {
   item: null, doc: null, pages: [], z: 1, fitW: 0, contentW: 0, M: 12, GAP: 16,
-  tool: 'pen', color: ls('tr.color', 'red'), wi: +ls('tr.wi', '1'), list: ls('tr.list', 'bullet'), neat: ls('tr.neat', '0') === '1',
+  tool: 'pen', color: ls('tr.color', 'red'), wi: +ls('tr.wi', '1'), list: ls('tr.list', 'bullet'), neat: ls('tr.neat', '0') === '1', neatLvl: +ls('tr.neatlvl', '2'), // 0 as written, 1 smooth, 2 super neat (default)
   finger: false, // finger-draws lasts for one file only; a saved setting left the drawing unmovable
   ink: { pages: {}, notes: {} }, undo: [], redo: [], cur: 0, open: false, gen: 0, lat: [],
 };
@@ -364,39 +381,97 @@ async function openItem(it) {
   $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.show;
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
   pagesEl.innerHTML = ''; V.pages = []; V.item = it; V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
+  V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0;
   try {
-    let rec = await DB.get('files', it.id);
-    const stale = rec && it.md5 && rec.md5 && rec.md5 !== it.md5;
-    if (!rec || stale) {
-      try {
-        if (!navigator.onLine) throw new Error('offline');
-        $('loading-text').textContent = 'Downloading ' + fmtSize(it.size);
-        const bytes = await Drive.download(it.id);
-        rec = { bytes, md5: it.md5, name: it.name, at: Date.now() };
-        await DB.put('files', it.id, rec);
-      } catch (e) {
-        if (!rec) throw e.message === 'offline' ? new Error('This file is not on this pad yet. Open it once with wifi.') : e;
-        toast('Showing the copy on this pad - the newer one could not be downloaded right now.');
-      }
-    }
-    if (gen !== V.gen) return;
-    V.bytes = rec.bytes; V.md5 = rec.md5 || it.md5;
     V.ink = await loadInk(it); V.inkReady = true;
-    if (stale && countInk(V.ink)) setTimeout(() => toast('This file was updated since your marks. Your marks are kept on the same pages.', 5000), 400);
-    V.doc = await pdfjs.getDocument({ data: rec.bytes.slice(0), ...PDF_OPTS }).promise;
-    for (let i = 1; i <= V.doc.numPages; i++) {
-      const p = await V.doc.getPage(i);
-      const vp = p.getViewport({ scale: 1 });
-      V.pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, el: null, base: null, baseW: 0, detail: null, label: String(i) });
-    }
-    try { const labels = await V.doc.getPageLabels(); if (labels) labels.forEach((l, k) => l && (V.pages[k].label = l)); } catch {}
     if (gen !== V.gen) return;
-    buildPages(); layout(); lastW = scroller.clientWidth; V.cur = 0; V.finger = false; setFinger(); localStorage.removeItem('tr.finger'); scroller.scrollTop = 0; scroller.scrollLeft = 0;
-    $('loading').hidden = true; schedule();
-    buildDrawer();
+    if (hasPack(it) && await openPack(it, gen)) { // light pictures on screen at once; the full drawing follows quietly (zoom detail, sending)
+      V.pdfP = loadPdf(it, gen); V.pdfP.catch((e) => { if (gen === V.gen && !(e instanceof NeedSignIn)) console.warn('full drawing', e); });
+      return;
+    }
+    await loadPdf(it, gen);
+    if (gen !== V.gen) return;
+    startView(); buildDrawer();
   } catch (e) {
     if (e instanceof NeedSignIn) { closeViewer(); setStatus(needSignInHtml(e)); $('signin').onclick = connectGoogle; return; }
     $('loading-text').textContent = e.message;
+  }
+}
+function startView() {
+  buildPages(); layout(); lastW = scroller.clientWidth; V.cur = 0; V.finger = false; setFinger(); localStorage.removeItem('tr.finger'); scroller.scrollTop = 0; scroller.scrollLeft = 0;
+  $('loading').hidden = true; schedule();
+}
+/** the PDF itself: from this pad, or downloaded. With a light pack open it fills in pg.p behind the pictures. */
+async function loadPdf(it, gen) {
+  let rec = await DB.get('files', it.id);
+  const stale = rec && it.md5 && rec.md5 && rec.md5 !== it.md5;
+  if (!rec || stale) {
+    try {
+      if (!navigator.onLine) throw new Error('offline');
+      if (!V.pack) $('loading-text').textContent = 'Downloading ' + fmtSize(it.size);
+      const bytes = await Drive.download(it.id);
+      rec = { bytes, md5: it.md5, name: it.name, at: Date.now() };
+      await DB.put('files', it.id, rec);
+    } catch (e) {
+      if (!rec) throw e.message === 'offline' ? new Error('This file is not on this pad yet. Open it once with wifi.') : e;
+      toast('Showing the copy on this pad - the newer one could not be downloaded right now.');
+    }
+  }
+  if (gen !== V.gen) return;
+  V.bytes = rec.bytes; V.md5 = rec.md5 || it.md5;
+  if (stale && countInk(V.ink)) setTimeout(() => toast('This file was updated since your marks. Your marks are kept on the same pages.', 5000), 400);
+  const doc = await pdfjs.getDocument({ data: rec.bytes.slice(0), ...PDF_OPTS }).promise;
+  if (gen !== V.gen) { doc.destroy(); return; }
+  V.doc = doc;
+  const fromPack = V.pages.length > 0;
+  let labels = null; try { labels = await doc.getPageLabels(); } catch {}
+  for (let i = 1; i <= doc.numPages; i++) {
+    const p = await doc.getPage(i); if (gen !== V.gen) return;
+    const vp = p.getViewport({ scale: 1 });
+    if (fromPack) { const pg = V.pages[i - 1]; if (pg) { pg.p = p; pg.vp = vp; } }
+    else V.pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, el: null, base: null, baseW: 0, detail: null, label: labels?.[i - 1] || String(i) });
+  }
+  if (fromPack) { buildOutline(); schedule(); }
+}
+
+/* ---------------------------------------------------------------- light packs: one small file of page pictures (MSI/Surface lightpages.py) */
+const hasPack = (it) => !!(it.ap?.light && it.ap.lightMd5 && it.ap.lightMd5 === it.md5);
+function packHead(buf, n) {
+  if (n < 12) return null;
+  if (String.fromCharCode(...buf.subarray(0, 8)) !== 'TRPAGES1') throw new Error('not a page pack');
+  const len = buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24);
+  if (n < 12 + len) return null;
+  const j = JSON.parse(new TextDecoder().decode(buf.subarray(12, 12 + len))); j.base = 12 + len;
+  return j;
+}
+const packHas = (o, l) => !!V.pack && V.head && V.head.base + o + l <= V.packN;
+function packBlob(o, l) { const b = V.head.base + o; return new Blob([V.pack.subarray(b, b + l)], { type: 'image/webp' }); }
+async function openPack(it, gen) {
+  const setup = (head) => {
+    V.head = head;
+    V.pages = head.pages.map((p, k) => ({ i: k, p: null, vp: null, w: p.w, h: p.h, el: null, base: null, baseW: 0, detail: null, label: p.label || String(k + 1), pk: p }));
+    startView(); buildDrawer();
+  };
+  const rec = await DB.get('files', 'pack:' + it.id);
+  if (rec && rec.light === it.ap.light) {
+    V.pack = rec.bytes; V.packN = rec.bytes.length; V.packDone = true; setup(packHead(rec.bytes, rec.bytes.length)); return true;
+  }
+  if (!navigator.onLine) return false;
+  let head = null;
+  try {
+    const bytes = await Drive.stream(it.ap.light, 0, (buf, n) => {
+      if (gen !== V.gen) return;
+      V.pack = buf; V.packN = n;
+      if (!head) { head = packHead(buf, n); if (head) setup(head); } else schedule();
+    });
+    if (gen !== V.gen) return true;
+    V.pack = bytes; V.packN = bytes.length; V.packDone = true; schedule();
+    DB.put('files', 'pack:' + it.id, { bytes, light: it.ap.light, at: Date.now() }).catch(() => {});
+    return true;
+  } catch (e) {
+    if (head) { V.packDone = true; toast('The page pictures stopped downloading - the full drawing is on its way.'); return true; }
+    if (e instanceof NeedSignIn) throw e;
+    console.warn('pack', e); return false; // fall back to the PDF
   }
 }
 
@@ -409,8 +484,8 @@ function closeViewer() {
   V.open = false; V.gen++;
   const saved = saveInkNow();
   for (const pg of V.pages) { pg.task?.cancel?.(); pg.dtask?.cancel?.(); }
-  V.doc?.destroy(); V.doc = null; V.pages = []; pagesEl.innerHTML = '';
-  $('drawer').hidden = true; $('notesheet').hidden = true; $('sendsheet').hidden = true; hidePops();
+  V.doc?.destroy(); V.doc = null; V.pages = []; V.pack = null; V.head = null; pagesEl.innerHTML = '';
+  $('drawer').hidden = true; $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; Snap.off(); hidePops();
   $('viewer').hidden = true; $('home').hidden = false;
   saved.catch(() => {}).finally(() => { if (!V.open) V.inkReady = false; renderList(); applyUpdate(); });
 }
@@ -502,14 +577,38 @@ async function queueBase() {
     for (;;) {
       if (gen !== V.gen) return;
       const near = visiblePages(scroller.clientHeight * 1.5);
-      const want = near.find((pg) => !pg.base || pg.baseW < V.fitW * DPR() * 0.95 && pg.baseW < maxBaseW(pg));
+      // pictures first (cheap, decoded off the main thread), nearest page first; pdf.js only for pages with no picture
+      const vis = visiblePages(), order = [...vis, ...near.filter((p) => !vis.includes(p))];
+      // 1) a tiny thumbnail on every page in view (2 ms), 2) the sharp picture, 3) pdf.js only where there is no picture
+      let want = null, thumbOnly = false;
+      if (V.head) {
+        want = vis.find((pg) => !pg.base && !pg.thumb && packHas(pg.pk.to, pg.pk.tl)); thumbOnly = !!want;
+        want ||= order.find((pg) => !pg.base && packHas(pg.pk.o, pg.pk.l));
+        want ||= order.find((pg) => !pg.base && !pg.thumb && packHas(pg.pk.to, pg.pk.tl)); if (want && !thumbOnly && !packHas(want.pk.o, want.pk.l)) thumbOnly = true;
+        if (want) { await showPicture(want, thumbOnly); continue; }
+        want = order.find((pg) => !pg.base && V.packDone && pg.p);
+      } else want = order.find((pg) => pg.p && (!pg.base || pg.baseW < V.fitW * DPR() * 0.95 && pg.baseW < maxBaseW(pg)));
       if (!want) break;
       await renderBase(want);
     }
     // free far pages (keep memory low on the pad)
     const keep = new Set(visiblePages(scroller.clientHeight * 4).map((p) => p.i));
-    for (const pg of V.pages) if (pg.base && !keep.has(pg.i)) { pg.base.width = 0; pg.base.remove(); pg.base = null; pg.baseW = 0; }
+    for (const pg of V.pages) if (!keep.has(pg.i)) { if (pg.base) { pg.base.width = 0; pg.base.remove(); pg.base = null; pg.baseW = 0; } if (pg.thumb) { pg.thumb.remove(); pg.thumb = null; } }
   } finally { baseBusy = false; }
+}
+/** a page picture from the light pack; the small thumbnail stands in while the full one is still downloading */
+async function showPicture(pg, thumbOnly) {
+  const full = !thumbOnly && packHas(pg.pk.o, pg.pk.l);
+  const url = URL.createObjectURL(full ? packBlob(pg.pk.o, pg.pk.l) : packBlob(pg.pk.to, pg.pk.tl));
+  const img = new Image(); img.className = 'base'; img.decoding = 'async'; img.draggable = false; img.src = url;
+  try { await img.decode(); } catch { URL.revokeObjectURL(url); if (full) pg.base = document.createElement('i'); else pg.thumb = document.createElement('i'); return; }
+  URL.revokeObjectURL(url);
+  if (!V.open || !pg.el) return;
+  if (full) {
+    pg.el.insertBefore(img, pg.el.firstChild); pg.base = img; pg.baseW = img.naturalWidth;
+    if (pg.thumb) { pg.thumb.remove(); pg.thumb = null; }
+    if (!V.tFirst) { V.tFirst = performance.now(); window.__trOpenMs = Math.round(V.tFirst - V.t0); }
+  } else { pg.el.insertBefore(img, pg.el.firstChild); pg.thumb = img; }
 }
 function maxBaseW(pg) { const maxPx = 7e6; return Math.floor(Math.sqrt(maxPx * pg.w / pg.h)); }
 async function renderBase(pg) {
@@ -530,7 +629,7 @@ async function renderDetails() {
   const d = DPR(), gen = V.gen;
   for (const pg of visiblePages()) {
     const needW = pg.cssW * d;
-    if (!pg.base || needW <= pg.baseW * 1.15) { if (pg.detail) pg.detail.style.display = 'none'; continue; }
+    if (!pg.base || !pg.p || needW <= pg.baseW * 1.15) { if (pg.detail) pg.detail.style.display = 'none'; continue; }
     const x0 = Math.max(0, scroller.scrollLeft - pg.left), y0 = Math.max(0, scroller.scrollTop - pg.top);
     const x1 = Math.min(pg.cssW, scroller.scrollLeft + scroller.clientWidth - pg.left), y1 = Math.min(pg.cssH, scroller.scrollTop + scroller.clientHeight - pg.top);
     if (x1 <= x0 || y1 <= y0) continue;
@@ -770,7 +869,7 @@ function addPoints(e) {
   if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; drawLive(); const l = performance.now() - ts; if (l >= 0 && l < 500) { V.lat.push(l); if (V.lat.length > 400) V.lat.shift(); } });
 }
 window.__trLagReset = () => { V.lat.length = 0; };
-window.__trState = () => ({ open: V.open, z: +V.z.toFixed(3), cur: V.cur, pages: V.pages.length, strokes: V.ink ? Object.values(V.ink.pages || {}).reduce((n, a) => n + (a?.length || 0), 0) : 0, notes: V.ink ? Object.keys(V.ink.notes || {}).length : 0, tool: V.tool, sl: scroller.scrollLeft, st: scroller.scrollTop }); // read-only, for the pad test
+window.__trState = () => ({ open: V.open, z: +V.z.toFixed(3), cur: V.cur, pages: V.pages.length, strokes: V.ink ? Object.values(V.ink.pages || {}).reduce((n, a) => n + (a?.length || 0), 0) : 0, notes: V.ink ? Object.keys(V.ink.notes || {}).length : 0, tool: V.tool, sl: scroller.scrollLeft, st: scroller.scrollTop, pack: !!V.head, packDone: !!V.packDone, packMB: +(V.packN / 1e6).toFixed(1), sizeOk: V.pages.every((p) => !p.vp || (Math.abs(p.vp.width - p.w) < 0.6 && Math.abs(p.vp.height - p.h) < 0.6)), pdf: !!V.doc, pdfPages: V.pages.filter((p) => p.p).length, openMs: window.__trOpenMs || 0, pics: document.querySelectorAll('img.base').length, details: V.pages.filter((p) => p.detail && p.detail.style.display !== 'none').length }); // read-only, for the pad test
 window.__trLag = () => { const a = [...V.lat].sort((m, n) => m - n); return a.length ? { n: a.length, median: +a[a.length >> 1].toFixed(1), p95: +a[Math.floor(a.length * 0.95)].toFixed(1) } : null; };
 
 function act(a) { V.undo.push(a); V.redo.length = 0; }
@@ -786,11 +885,14 @@ function endDraw(tUp) {
     if (V.tool === 'list') { placeStamp(pg, u); return; }
   }
   if (st.t === 'hl') { const s = straightenHL(st.p, pg.s); if (s) st.p = s; }
-  else if (!st.shape) st.p = smooth(st.p);
+  else if (!st.shape) {
+    if (V.neatLvl === 2) { st.p = smoothNeat(st.p, pg.s); const ln = autoStraight(st.p, pg.s); if (ln) { st.p = ln; st.shape = 'line'; } }
+    else if (V.neatLvl === 1) st.p = smooth(st.p);
+  }
   list.push(st);
   act({ undo: () => { const ix = list.lastIndexOf(st); if (ix >= 0) list.splice(ix, 1); }, redo: () => list.push(st) });
   V.lastInk = pg.i;
-  if (V.neat && st.t === 'pen' && !st.shape) queueNeat(pg, st);
+  if ((V.neat || V.neatLvl === 2) && st.t === 'pen' && !st.shape && !st.stamp) queueNeat(pg, st);
   inkChanged(); schedule();
 }
 function placeStamp(pg, u) {
@@ -820,7 +922,7 @@ function rearmNeat() { if (neatQ) { clearTimeout(neatQ.timer); neatQ.timer = set
 function commitNeat() {
   const q = neatQ; neatQ = null; if (!q) return; clearTimeout(q.timer);
   const list = V.ink.pages[q.pi] || [], live = q.strokes.filter((s) => list.includes(s)); if (!live.length) return;
-  const r = neatGroup(live, q.Lu); if (!r) return;
+  const r = V.neat ? neatGroup(live, q.Lu) : levelGroup(live, q.Lu, V.pages.find((p) => p.i === q.pi)?.s || 1); if (!r) return;
   const before = r.map((x) => x.st.p), after = r.map((x) => x.p);
   const apply = (arr) => r.forEach((x, k) => { x.st.p = arr[k]; });
   apply(after); act({ undo: () => apply(before), redo: () => apply(after) });
@@ -896,6 +998,7 @@ function updateRail() {
   $('neat').classList.toggle('on', V.neat);
   document.querySelectorAll('#palette [data-color]').forEach((b) => b.classList.toggle('on', b.dataset.color === V.color));
   document.querySelectorAll('#palette [data-w]').forEach((b) => b.classList.toggle('on', +b.dataset.w === V.wi));
+  document.querySelectorAll('#palette [data-neat]').forEach((b) => b.classList.toggle('on', +b.dataset.neat === V.neatLvl));
   document.querySelectorAll('#listpop [data-list]').forEach((b) => b.classList.toggle('on', b.dataset.list === V.list));
 }
 function openPop(id, btn) {
@@ -911,7 +1014,8 @@ $('rail').addEventListener('click', (e) => {
   V.tool = t; updateRail();
 });
 $('palette').addEventListener('click', (e) => {
-  const c = e.target.closest('[data-color]'), w = e.target.closest('[data-w]');
+  const c = e.target.closest('[data-color]'), w = e.target.closest('[data-w]'), nt = e.target.closest('[data-neat]');
+  if (nt) { commitNeat(); V.neatLvl = +nt.dataset.neat; localStorage.setItem('tr.neatlvl', V.neatLvl); toast(['As written: your strokes are kept exactly', 'Smooth: shaky strokes are steadied', 'Super neat: strokes steadied, straight lines made straight, sloping words levelled'][V.neatLvl], 3000); }
   if (c) { V.color = c.dataset.color; localStorage.setItem('tr.color', V.color); if (V.tool === 'hl' || V.tool === 'eraser') V.tool = 'pen'; }
   if (w) { V.wi = +w.dataset.w; localStorage.setItem('tr.wi', V.wi); }
   updateRail(); hidePops();
@@ -1043,6 +1147,59 @@ const Hw = (() => {
   return { clear: () => { strokes = []; cur = null; requestAnimationFrame(paint); $('hw-state').textContent = ''; } };
 })();
 
+/* ---------------------------------------------------------------- snap: drag a box, send that part of the drawing (with his marks) to the Claude app */
+const Snap = (() => {
+  const layer = $('snaplayer'), rectEl = $('snaprect');
+  let a = null, file = null, url = '';
+  const on = (v) => { layer.hidden = !v; $('snap').classList.toggle('on', v); rectEl.hidden = true; a = null; };
+  $('snap').onclick = () => { hidePops(); if (!V.open || !V.pages.length) return; commitNeat(); on(layer.hidden); };
+  const box = (e) => { const r = layer.getBoundingClientRect(); return { x: Math.min(a.x, e.clientX) - r.left, y: Math.min(a.y, e.clientY) - r.top, w: Math.abs(e.clientX - a.x), h: Math.abs(e.clientY - a.y) }; };
+  layer.addEventListener('pointerdown', (e) => { layer.setPointerCapture(e.pointerId); a = { x: e.clientX, y: e.clientY, id: e.pointerId }; rectEl.hidden = false; Object.assign(rectEl.style, { left: '0', top: '0', width: '0', height: '0' }); });
+  layer.addEventListener('pointermove', (e) => { if (!a || e.pointerId !== a.id) return; const b = box(e); Object.assign(rectEl.style, { left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px' }); });
+  layer.addEventListener('pointerup', async (e) => {
+    if (!a || e.pointerId !== a.id) return;
+    const b = box(e), lr = layer.getBoundingClientRect(); a = null;
+    if (b.w < 24 || b.h < 24) { rectEl.hidden = true; toast('Drag a bigger box round the part you want.'); return; }
+    on(false);
+    try { file = await grab(lr.left + b.x, lr.top + b.y, b.w, b.h); } catch (err) { toast('Could not make the picture: ' + err.message); return; }
+    if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(file); $('snapimg').src = url;
+    $('snapsheet').hidden = false;
+  });
+  layer.addEventListener('pointercancel', () => { a = null; rectEl.hidden = true; });
+  /** paint what is on screen inside the box: page pictures / pdf canvases, then his ink on top */
+  async function grab(x, y, w, h) {
+    const d = Math.min(DPR() * 1.5, 4096 / Math.max(w, h));
+    const cv = document.createElement('canvas'); cv.width = Math.round(w * d); cv.height = Math.round(h * d);
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#1d2a35'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(d, 0, 0, d, -x * d, -y * d);
+    for (const pg of visiblePages()) {
+      const pr = pg.el.getBoundingClientRect();
+      if (pr.right < x || pr.left > x + w || pr.bottom < y || pr.top > y + h) continue;
+      ctx.fillStyle = '#fff'; ctx.fillRect(pr.left, pr.top, pr.width, pr.height);
+      const src = pg.base || pg.thumb; if (src && (src.naturalWidth || src.width)) ctx.drawImage(src, pr.left, pr.top, pr.width, pr.height);
+      if (pg.detail && pg.detail.style.display !== 'none') { const dr = pg.detail.getBoundingClientRect(); ctx.drawImage(pg.detail, dr.left, dr.top, dr.width, dr.height); }
+    }
+    const ir = inkCv.getBoundingClientRect();
+    ctx.globalCompositeOperation = 'multiply'; ctx.drawImage(inkCv, ir.left, ir.top, ir.width, ir.height); ctx.globalCompositeOperation = 'source-over';
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png')); cv.width = 0;
+    const pgName = V.pages[V.cur]?.label || String(V.cur + 1);
+    const safe = (V.item?.name || 'drawing').replace(/\.pdf$/i, '').replace(/[^\w .-]+/g, ' ').trim().slice(0, 60);
+    return new File([blob], `${safe} - sheet ${pgName}.png`.replace(/\s+/g, ' '), { type: 'image/png' });
+  }
+  const close = () => { $('snapsheet').hidden = true; };
+  $('snap-cancel').onclick = close;
+  $('snap-again').onclick = () => { close(); on(true); };
+  $('snap-go').onclick = async () => {
+    if (!file) return;
+    const text = `${(V.item?.name || '').replace(/\.pdf$/i, '')} - sheet ${V.pages[V.cur]?.label || V.cur + 1}`;
+    try {
+      if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: text, text }); close(); return; }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': file })]); close(); toast('Picture copied - paste it into Claude.', 4000);
+    } catch (e) { if (e?.name !== 'AbortError') toast('Could not send: ' + e.message); }
+  };
+  return { off: () => on(false) };
+})();
+
 /* ---------------------------------------------------------------- sheets drawer */
 let thumbObs;
 function buildDrawer() {
@@ -1067,6 +1224,12 @@ function markThumbInk() {
 function markThumb() { document.querySelectorAll('.thumb').forEach((b) => b.classList.toggle('cur', +b.dataset.i === V.cur)); }
 async function renderThumb(i) {
   const pg = V.pages[i]; if (!pg) return;
+  if (pg.pk && packHas(pg.pk.to, pg.pk.tl)) {
+    const img = new Image(); img.decoding = 'async'; img.style.width = '100%'; img.src = URL.createObjectURL(packBlob(pg.pk.to, pg.pk.tl));
+    img.onload = () => URL.revokeObjectURL(img.src);
+    document.querySelector(`.thumb[data-i="${i}"] .tw`)?.appendChild(img); return;
+  }
+  if (!pg.p) { setTimeout(() => V.open && renderThumb(i), 1500); return; }
   const W = 170 * DPR(), vp = pg.p.getViewport({ scale: W / pg.w });
   const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
   const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
@@ -1113,6 +1276,7 @@ $('sendsheet').addEventListener('click', (e) => { if (e.target.id === 'sendsheet
 $('send-go').onclick = async () => {
   const prog = $('send-progress'); prog.hidden = false; $('send-go').disabled = true; $('send-cancel').disabled = true; sending = true;
   try {
+    if (!V.bytes) { prog.textContent = 'Getting the full drawing first'; if (!V.pdfP) throw new Error('The full drawing is not on this pad yet'); await V.pdfP; if (!V.bytes || !V.pages.every((pg) => pg.vp)) throw new Error('The full drawing is not on this pad yet'); }
     prog.textContent = 'Putting your marks into the PDF';
     const item = V.item; let saved = true;
     try { await saveInkNow(); } catch { saved = false; }

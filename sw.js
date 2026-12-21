@@ -1,5 +1,5 @@
 // Tryfer Review offline shell. Bump VERSION on every release (one version = one set of files).
-const VERSION = 'tr-v23';
+const VERSION = 'tr-v25';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'neat.js', 'config.js', 'manifest.webmanifest',
   'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/pdf-lib.esm.min.js',
   'fonts/barlow-latin-500-normal.woff2', 'fonts/barlow-latin-600-normal.woff2',

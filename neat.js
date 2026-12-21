@@ -102,3 +102,51 @@ export function neatGroup(strokes, Lu) {
   if (k === 1 && Math.abs(line - base) < 0.04 * Lu) return null;
   return info.map((i) => ({ st: i.st, p: i.st.p.map((q) => [r2(px + (q[0] - px) * k), r2(line + (q[1] - base) * k), q[2]]) }));
 }
+
+/** even spacing along the stroke (step in page units); keeps the pen pressure of the nearest raw point */
+function resample(p, step) {
+  if (p.length < 3) return p;
+  const out = [p[0]]; let carry = 0;
+  for (let k = 1; k < p.length; k++) {
+    const a = p[k - 1], b = p[k], d = dist(a, b); if (!d) continue;
+    let t = step - carry;
+    while (t <= d) { out.push([a[0] + ((b[0] - a[0]) * t) / d, a[1] + ((b[1] - a[1]) * t) / d, b[2]]); t += step; }
+    carry = d - (t - step);
+  }
+  const z = p[p.length - 1]; if (dist(out[out.length - 1], z) > step * 0.3) out.push(z); else out[out.length - 1] = z;
+  return out;
+}
+
+/** super neat: steadier strokes (even spacing, then a wider smooth - about 3 screen px), endpoints kept */
+export function smoothNeat(pts, s) {
+  if (pts.length < 4) return smooth(pts);
+  return smooth(resample(pts, 2 / s), 4);
+}
+
+/** super neat: a long stroke that is nearly straight becomes dead straight, level / upright / 45 when close */
+export function autoStraight(pts, s) {
+  if (pts.length < 3) return null;
+  const a = pts[0], z = pts[pts.length - 1], D = dist(a, z) * s, P = plen(pts) * s;
+  if (D < 70 || D / P < 0.94 || maxDev(pts, a, z, 0, pts.length - 1) * s > Math.max(5, 0.035 * D)) return null;
+  return seg(a, snapAngle(a, z), 0.5, 1);
+}
+
+/** super neat: level a sloping word or phrase (strokes written together). h = one line height in page units.
+ *  Fits the baseline through the lowest point of each slice of the writing and turns it level (1.5 to 12 degrees). */
+export function levelGroup(strokes, h, s) {
+  const pts = strokes.flatMap((st) => st.p); if (pts.length < 6) return null;
+  let x0 = Infinity, x1 = -Infinity; for (const q of pts) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); }
+  if ((x1 - x0) * s < 80) return null; // too short to judge a slope
+  const bw = Math.max(h * 0.45, (x1 - x0) / 24), bins = new Map();
+  for (const q of pts) { const k = Math.floor((q[0] - x0) / bw), b = bins.get(k); if (!b || q[1] > b[1]) bins.set(k, q); }
+  let B = [...bins.values()]; if (B.length < 3) return null;
+  const fit = (A) => { const n = A.length, mx = A.reduce((m, q) => m + q[0], 0) / n, my = A.reduce((m, q) => m + q[1], 0) / n;
+    let sxx = 0, sxy = 0; for (const q of A) { sxx += (q[0] - mx) ** 2; sxy += (q[0] - mx) * (q[1] - my); } return { m: sxx ? sxy / sxx : 0, mx, my }; };
+  let f = fit(B);
+  const keep = B.filter((q) => Math.abs(q[1] - (f.my + f.m * (q[0] - f.mx))) < 0.3 * h); // drop descenders (g, y, p)
+  if (keep.length >= 3) { B = keep; f = fit(B); }
+  const ang = Math.atan(f.m), deg = Math.abs((ang * 180) / Math.PI);
+  if (deg < 1.5 || deg > 12) return null;
+  const cx = x0, cy = f.my + f.m * (x0 - f.mx), c = Math.cos(-ang), sn = Math.sin(-ang);
+  return strokes.map((st) => ({ st, p: st.p.map((q) => { const dx = q[0] - cx, dy = q[1] - cy; return [r2(cx + dx * c - dy * sn), r2(cy + dx * sn + dy * c), q[2]]; }) }));
+}
