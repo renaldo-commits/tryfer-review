@@ -100,17 +100,24 @@ button{font:inherit;color:inherit;cursor:pointer}
 .doc-title{flex:1;min-width:0;padding:0 6px}
 .doc-title .kicker{font-size:12px}
 .doc-name{font-weight:600;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.page-ind{font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:20px;letter-spacing:.06em;padding:0 10px;color:var(--pale);white-space:nowrap}
+.pager{display:flex;align-items:center;flex:none}
+.spacer{position:absolute;width:1px;height:1px;pointer-events:none}
+.zoomfit{position:absolute;right:14px;bottom:14px;z-index:4;display:flex;align-items:center;gap:12px;min-height:52px;padding:0 18px;border:1px solid var(--line);border-radius:0;background:var(--ink);color:var(--off);font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:19px;letter-spacing:.06em}
+.zoomfit[hidden]{display:none}
+.zoomfit.wait::before{content:"Loading sharp drawing";font-weight:500;color:var(--pale)}
+.zoomfit b{font-weight:600;color:var(--teal-hi)}
+.zoomfit:active{background:var(--panel)}
+.page-ind{min-height:var(--tap);border:0;background:transparent;font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:20px;letter-spacing:.06em;padding:0 6px;color:var(--pale);white-space:nowrap}
 .stage{position:relative;flex:1;min-width:0;overflow:hidden;background:#3A4651}
 .scroller{position:absolute;inset:0;overflow:auto;scrollbar-width:thin}
-.pages{position:relative}
+.pages{position:relative;transform-origin:0 0}
 .page{position:absolute;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.25);overflow:hidden}
 .page canvas{position:absolute;left:0;top:0;pointer-events:none}
 .page canvas.base{width:100%;height:100%}
 .page img.base{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;user-select:none}
 .page .pnum{position:absolute;left:-1px;top:-1px;padding:2px 7px;font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:13px;background:var(--ink);color:var(--pale);pointer-events:none}
 .page .notechip{position:absolute;right:0;top:0;padding:4px 9px;background:var(--red);color:#fff;font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:14px;letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
-canvas.ink{position:absolute;inset:0;width:100%;height:100%;touch-action:none;mix-blend-mode:multiply}
+canvas.ink{position:absolute;inset:0;transform-origin:0 0;width:100%;height:100%;touch-action:none;mix-blend-mode:multiply}
 .loading{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:16px;background:#3A4651;font-family:"Barlow Condensed",sans-serif;font-size:20px;letter-spacing:.12em;text-transform:uppercase}
 .spinner{width:40px;height:40px;border:3px solid var(--line);border-top-color:var(--teal-hi);animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -249,6 +256,7 @@ textarea:focus{outline:2px solid var(--teal-hi);outline-offset:-2px}
   .brand h1{font-size:32px}
   .btn{padding:0 14px;font-size:16px}
   .page-ind{display:none}
+  .pager .icon-btn{width:44px}
   .view-bar .btn-send{padding:0 12px}
 }
 .snaplayer{position:absolute;inset:0;z-index:6;cursor:crosshair;touch-action:none;background:rgba(10,18,24,.18)}

@@ -85,7 +85,11 @@
       <div id="doc-show" class="kicker"></div>
       <div id="doc-name" class="doc-name"></div>
     </div>
-    <div id="page-ind" class="page-ind">1 / 1</div>
+    <div class="pager">
+      <button id="pg-prev" class="icon-btn" type="button" aria-label="Previous sheet"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
+      <button id="page-ind" class="page-ind" type="button" aria-label="All sheets">1 / 1</button>
+      <button id="pg-next" class="icon-btn" type="button" aria-label="Next sheet"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
+    </div>
     <button id="del" class="btn btn-ghost delbtn" type="button" hidden>Delete</button>
     <button id="send" class="btn btn-send" type="button">Send notes</button>
   </header>
@@ -115,6 +119,7 @@
   <div id="stage" class="stage">
     <div id="scroller" class="scroller"><div id="pages" class="pages"></div></div>
     <canvas id="ink" class="ink"></canvas>
+    <button id="zoomfit" class="zoomfit" type="button" hidden><span id="zoompct">100%</span><b>Whole sheet</b></button>
     <div id="snaplayer" class="snaplayer" hidden><div id="snaprect" class="snaprect" hidden></div><div class="snaphint">Drag a box round what you want to ask Claude about</div></div>
     <div id="loading" class="loading" hidden><div class="spinner"></div><div id="loading-text">Opening</div></div>
   </div>

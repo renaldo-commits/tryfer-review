@@ -662,6 +662,7 @@ async function loadPdf(it, gen) {
   if (gen !== V.gen) { doc.destroy(); return; }
   V.doc = doc;
   const fromPack = V.pages.length > 0;
+  if (fromPack) { window.__trDocMs = Math.round(performance.now() - V.t0); showZoom(V.z); schedule(); } // the sheet on screen gets sharp first, the rest of the pages follow
   let labels = null; try { labels = await doc.getPageLabels(); } catch {}
   for (let i = 1; i <= doc.numPages; i++) {
     const p = await doc.getPage(i); if (gen !== V.gen) return;
@@ -670,6 +671,14 @@ async function loadPdf(it, gen) {
     else V.pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, el: null, base: null, baseW: 0, detail: null, label: labels?.[i - 1] || String(i) });
   }
   if (fromPack) { buildOutline(); schedule(); }
+}
+
+/** the page from the full drawing, fetched the first time it is needed */
+async function ensurePage(pg) {
+  if (pg.p) return pg.p;
+  const doc = V.doc; if (!doc) return null;
+  pg.pq ||= doc.getPage(pg.i + 1);
+  try { const p = await pg.pq; if (V.doc !== doc) return null; if (!pg.p) { pg.p = p; pg.vp = p.getViewport({ scale: 1 }); } return p; } catch { pg.pq = null; return null; }
 }
 
 /* ---------------------------------------------------------------- light packs: one small file of page pictures (MSI/Surface lightpages.py) */
@@ -733,16 +742,16 @@ function applyUpdate() { if (updReady && !V.open && !sending) location.reload();
 function closeViewer() {
   if (!V.open) return;
   if (sending) { history.pushState({ v: 1 }, ''); toast('Sending - one moment, then Back.'); return; }
-  commitNeat();
+  endPinch(); cancelAnimationFrame(inertia); commitNeat();
   V.open = false; V.gen++; $('fsnap').hidden = false;
   const saved = saveInkNow();
   for (const pg of V.pages) { pg.task?.cancel?.(); pg.dtask?.cancel?.(); }
   V.doc?.destroy(); V.doc = null; V.pages = []; V.pack = null; V.head = null; pagesEl.innerHTML = '';
-  $('drawer').hidden = true; $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; Snap.off(); hidePops();
+  showDrawer(false); $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; Snap.off(); hidePops();
   $('viewer').hidden = true; $('home').hidden = false;
   saved.catch(() => {}).finally(() => { if (!V.open) V.inkReady = false; renderList(); applyUpdate(); });
 }
-$('back').onclick = () => history.back();
+$('back').onclick = () => { if (!$('drawer').hidden) showDrawer(false); else history.back(); };
 addEventListener('popstate', () => { if (V.open) closeViewer(); });
 
 /* ---------------------------------------------------------------- layout */
@@ -767,11 +776,15 @@ function layout() {
   for (const pg of V.pages) {
     pg.left = (V.contentW - pg.cssW) / 2;
     const st = pg.el.style; st.left = pg.left + 'px'; st.top = pg.top + 'px'; st.width = pg.cssW + 'px'; st.height = pg.cssH + 'px';
-    if (pg.detail) pg.detail.style.display = 'none';
   }
+  V.contentH = y;
   pagesEl.style.width = V.contentW + 'px'; pagesEl.style.height = y + 'px';
-  sizeInk();
+  sizeInk(); showZoom(V.z);
 }
+/** the smallest zoom = the whole sheet on the screen (or the full width when the sheet is wide) */
+function minZ(pg = V.pages[V.cur] || V.pages[0]) { return pg ? Math.min(1, Math.max(0.2, (scroller.clientHeight - 2 * V.GAP) / (V.fitW * pg.h / pg.w))) : 1; }
+const clampZ = (z) => Math.min(8, Math.max(minZ(), z));
+function showZoom(z) { const on = z > 1.02 && V.pages.length > 0, b = $('zoomfit'); b.hidden = !on; b.classList.toggle('wait', !V.doc); if (on) $('zoompct').textContent = Math.round(z * 100) + '%'; }
 function sizeInk() {
   const d = DPR(), w = scroller.clientWidth, h = scroller.clientHeight;
   if (inkCv.width !== Math.round(w * d) || inkCv.height !== Math.round(h * d)) { inkCv.width = Math.round(w * d); inkCv.height = Math.round(h * d); }
@@ -789,16 +802,68 @@ function toU(pg, c) { return { x: (c.x - pg.left) / pg.s, y: (c.y - pg.top) / pg
 const guideLu = (pg) => GUIDE_PX / pg.s;
 
 function zoomTo(z, clientX, clientY) {
-  z = Math.min(8, Math.max(0.5, z));
-  if (Math.abs(z - V.z) < 1e-4 || !V.pages.length) return;
-  commitNeat();
+  if (!V.pages.length) return;
+  endPinch(); z = clampZ(z);
+  if (Math.abs(z - V.z) < 1e-4) return;
+  commitNeat(); cancelAnimationFrame(inertia);
   const r = scroller.getBoundingClientRect();
   const cx = clientX ?? r.left + r.width / 2, cy = clientY ?? r.top + r.height / 2;
   const c = toContent(cx, cy), pg = pageAt(c.x, c.y), u = toU(pg, c);
   V.z = z; layout();
   scroller.scrollLeft = pg.left + u.x * pg.s - (cx - r.left);
   scroller.scrollTop = pg.top + u.y * pg.s - (cy - r.top);
-  schedule(true);
+  drawInk(); schedule(true);
+}
+
+/* Two fingers: while they move, the picture on screen is only moved and scaled as one piece (cheap, follows the fingers).
+ * The sheets are laid out again once, when the fingers lift, at exactly the same spot. */
+const spacer = document.createElement('div'); spacer.className = 'spacer'; spacer.hidden = true; scroller.appendChild(spacer);
+function startPinch() {
+  const [[idA, a], [idB, b]] = [...touches.entries()];
+  commitNeat(); clearTimeout(detailT);
+  const r = scroller.getBoundingClientRect(), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, c = toContent(mx, my), pg = pageAt(c.x, c.y);
+  for (const q of V.pages) q.dtask?.cancel?.();
+  spacer.style.left = scroller.scrollWidth - 1 + 'px'; spacer.style.top = scroller.scrollHeight - 1 + 'px'; spacer.hidden = false; // keeps the scroll range while the picture shrinks
+  pinch = { idA, idB, d0: Math.max(20, Math.hypot(a.x - b.x, a.y - b.y)), z0: V.z, rl: r.left, rt: r.top, cw: scroller.clientWidth, ch: scroller.clientHeight,
+    sl0: scroller.scrollLeft, st0: scroller.scrollTop, pg, u: toU(pg, c), mx, my, k: 1, raf: 0, lo: minZ(pg) / V.z, hi: 8 / V.z };
+  pinch.lo = Math.min(1, pinch.lo);
+  pagesEl.style.willChange = inkCv.style.willChange = 'transform';
+}
+function movePinch() {
+  const p = pinch, a = touches.get(p.idA), b = touches.get(p.idB); if (!a || !b) return;
+  p.k = Math.min(p.hi, Math.max(p.lo, Math.hypot(a.x - b.x, a.y - b.y) / p.d0)); p.mx = (a.x + b.x) / 2; p.my = (a.y + b.y) / 2;
+  if (!p.raf) p.raf = requestAnimationFrame(() => { p.raf = 0; if (pinch === p) paintPinch(p); });
+}
+/** where the sheets will lie when the fingers lift - the moving picture is put on exactly that spot, so nothing jumps */
+function pinchTo(p) {
+  const { pg, k } = p, w = pg.cssW * k, gaps = V.GAP * (pg.i + 1);
+  const maxW = (V.contentW > p.cw + 0.5 ? (V.contentW - V.M * 2) : pg.cssW) * k, cW = Math.max(p.cw, maxW + V.M * 2), left = (cW - w) / 2;
+  const top = gaps + (pg.top - gaps) * k, allGaps = V.GAP * (V.pages.length + 1), cH = allGaps + (V.contentH - allGaps) * k;
+  const clamp = (v, m) => Math.min(Math.max(0, m), Math.max(0, v));
+  return { left, top, sl: clamp(left + p.u.x * pg.s * k - (p.mx - p.rl), cW - p.cw), st: clamp(top + p.u.y * pg.s * k - (p.my - p.rt), cH - p.ch) };
+}
+function paintPinch(p) {
+  const g = pinchTo(p), tx = g.left - g.sl + p.sl0 - p.k * p.pg.left, ty = g.top - g.st + p.st0 - p.k * p.pg.top;
+  pagesEl.style.transform = `translate(${tx}px,${ty}px) scale(${p.k})`;
+  inkCv.style.transform = `translate(${tx + p.k * p.sl0 - p.sl0}px,${ty + p.k * p.st0 - p.st0}px) scale(${p.k})`;
+  showZoom(p.z0 * p.k);
+}
+function endPinch() {
+  const p = pinch; if (!p) return; pinch = null; cancelAnimationFrame(p.raf);
+  const g = pinchTo(p);
+  pagesEl.style.transform = inkCv.style.transform = pagesEl.style.willChange = inkCv.style.willChange = ''; spacer.hidden = true;
+  if (Math.abs(p.k - 1) > 1e-4) { V.z = p.z0 * p.k; layout(); }
+  scroller.scrollLeft = g.sl; scroller.scrollTop = g.st;
+  drawInk(); schedule(true);
+}
+/** one whole sheet on the screen */
+function wholeSheet(i) {
+  const pg = V.pages[i]; if (!pg) return;
+  endPinch(); cancelAnimationFrame(inertia); commitNeat();
+  const z = V.z > 1.02 ? minZ(pg) : V.z; if (z !== V.z) { V.z = z; layout(); }
+  V.jumpTo = i; clearTimeout(V.jumpT); V.jumpT = setTimeout(() => { V.jumpTo = null; }, 600);
+  scroller.scrollTop = pg.top - Math.max(V.GAP / 2, z < 1 ? (scroller.clientHeight - pg.cssH) / 2 : 0); scroller.scrollLeft = Math.max(0, pg.left - V.M);
+  drawInk(); schedule(true);
 }
 
 /* ---------------------------------------------------------------- rendering */
@@ -829,7 +894,7 @@ async function queueBase() {
     const gen = V.gen;
     for (;;) {
       if (gen !== V.gen) return;
-      const near = visiblePages(scroller.clientHeight * 1.5);
+      const near = visiblePages(scroller.clientHeight * 1.5 * Math.max(1, V.z)); // zoomed in: the sheets he zooms back out to stay ready
       // pictures first (cheap, decoded off the main thread), nearest page first; pdf.js only for pages with no picture
       const vis = visiblePages(), order = [...vis, ...near.filter((p) => !vis.includes(p))];
       // 1) a tiny thumbnail on every page in view (2 ms), 2) the sharp picture, 3) pdf.js only where there is no picture
@@ -839,14 +904,17 @@ async function queueBase() {
         want ||= order.find((pg) => !pg.base && packHas(pg.pk.o, pg.pk.l));
         want ||= order.find((pg) => !pg.base && !pg.thumb && packHas(pg.pk.to, pg.pk.tl)); if (want && !thumbOnly && !packHas(want.pk.o, want.pk.l)) thumbOnly = true;
         if (want) { await showPicture(want, thumbOnly); continue; }
-        want = order.find((pg) => !pg.base && V.packDone && pg.p);
+        want = order.find((pg) => !pg.base && V.packDone && (pg.p || (V.doc && !pg.noP)));
+        if (want && !(await ensurePage(want))) { want.noP = true; continue; }
       } else want = order.find((pg) => pg.p && (!pg.base || pg.baseW < V.fitW * DPR() * 0.95 && pg.baseW < maxBaseW(pg)));
       if (!want) break;
       if (penBusy() && !vis.includes(want)) { setTimeout(() => schedule(), 600); break; } // pages out of view can wait
       await renderBase(want);
     }
     // free far pages (keep memory low on the pad)
-    const keep = new Set(visiblePages(scroller.clientHeight * 4).map((p) => p.i));
+    const sharp = new Set(visiblePages(scroller.clientHeight * 0.5).map((p) => p.i));
+    for (const pg of V.pages) if (pg.detail && !sharp.has(pg.i)) dropDetail(pg);
+    const keep = new Set(visiblePages(scroller.clientHeight * 4 * Math.max(1, V.z)).map((p) => p.i));
     for (const pg of V.pages) if (!keep.has(pg.i)) { if (pg.base) { pg.base.width = 0; pg.base.remove(); pg.base = null; pg.baseW = 0; } if (pg.thumb) { pg.thumb.remove(); pg.thumb = null; } }
   } finally { baseBusy = false; }
 }
@@ -878,34 +946,56 @@ async function renderBase(pg) {
   if (pg.base) { pg.base.width = 0; pg.base.remove(); }
   pg.el.insertBefore(cv, pg.el.firstChild); pg.base = cv; pg.baseW = W;
 }
+function dropDetail(pg) { pg.detail.width = 0; pg.detail.remove(); pg.detail = null; pg.sharp = null; }
+/** the part of a sheet that is on the screen, as fractions of the sheet */
+function viewBox(pg, mx = 0, my = 0) {
+  const l = scroller.scrollLeft - pg.left, t = scroller.scrollTop - pg.top, f = (v) => Math.min(1, Math.max(0, v));
+  return { x0: f((l - mx) / pg.cssW), y0: f((t - my) / pg.cssH), x1: f((l + scroller.clientWidth + mx) / pg.cssW), y1: f((t + scroller.clientHeight + my) / pg.cssH) };
+}
+const coversView = (b, pg) => { const v = viewBox(pg), e = 0.002; return !!b && Math.abs(b.z / V.z - 1) < 0.02 && b.x0 <= v.x0 + e && b.y0 <= v.y0 + e && b.x1 >= v.x1 - e && b.y1 >= v.y1 - e; };
+let dRun = null, dAgain = false;
+/** the sharp picture over the part he is looking at, one job at a time. The old one stays (it moves with the sheet) until the new one is ready. */
 async function renderDetails() {
-  if (!V.open) return;
+  if (!V.open || pinch) return;
   if (penBusy()) { clearTimeout(detailT); detailT = setTimeout(renderDetails, 300); return; }
-  const d = DPR(), gen = V.gen;
-  for (const pg of visiblePages()) {
-    const needW = pg.cssW * d;
-    if (!pg.base || !pg.p || needW <= pg.baseW * 1.15) { if (pg.detail) pg.detail.style.display = 'none'; continue; }
-    const x0 = Math.max(0, scroller.scrollLeft - pg.left), y0 = Math.max(0, scroller.scrollTop - pg.top);
-    const x1 = Math.min(pg.cssW, scroller.scrollLeft + scroller.clientWidth - pg.left), y1 = Math.min(pg.cssH, scroller.scrollTop + scroller.clientHeight - pg.top);
-    if (x1 <= x0 || y1 <= y0) continue;
-    const key = [V.z, pg.cssW, x0, y0, x1, y1].map(Math.round).join() + '|' + V.z;
-    if (pg.detail && pg.detailKey === key) { pg.detail.style.display = ''; continue; } // already sharp here: a pen stroke does not draw the page again
-    let dd = d; while ((x1 - x0) * (y1 - y0) * dd * dd > 12e6) dd *= 0.8;
-    const vp = pg.p.getViewport({ scale: pg.s * dd });
-    const cv = document.createElement('canvas');
-    cv.width = Math.ceil((x1 - x0) * dd); cv.height = Math.ceil((y1 - y0) * dd);
-    const ctx = cv.getContext('2d', { alpha: false }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
-    pg.dtask?.cancel();
-    const z = V.z;
-    try {
-      pg.dtask = penFirst(pg.p.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -x0 * dd, -y0 * dd] }));
-      await pg.dtask.promise;
-    } catch (e) { if (e?.name === 'RenderingCancelledException') continue; console.warn(e); continue; } finally { pg.dtask = null; }
-    if (gen !== V.gen || z !== V.z) return;
-    Object.assign(cv.style, { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' });
-    if (pg.detail) { pg.detail.width = 0; pg.detail.remove(); }
-    pg.el.insertBefore(cv, pg.base.nextSibling); pg.detail = cv; pg.detailKey = key;
+  if (dRun) { dAgain = true; if (dRun.pg && !coversView(dRun.box, dRun.pg)) dRun.pg.dtask?.cancel(); return; }
+  const run = dRun = {}, gen = V.gen;
+  try {
+    do {
+      dAgain = false;
+      for (const pg of visiblePages()) {
+        if (gen !== V.gen || pinch) return;
+        if (pg.top + pg.cssH <= scroller.scrollTop || pg.top >= scroller.scrollTop + scroller.clientHeight) continue; // scrolled away meanwhile
+        if (!pg.base) continue;
+        if (pg.cssW * DPR() <= pg.baseW * 1.15) { if (pg.detail) dropDetail(pg); continue; }
+        if (coversView(pg.sharp, pg)) continue;
+        if (!(await ensurePage(pg))) continue;
+        if (gen !== V.gen || pinch) return;
+        await drawDetail(run, pg, gen); run.pg = null;
+      }
+    } while (dAgain && gen === V.gen && !pinch);
+  } finally { dRun = null; if (dAgain && V.open && !pinch) schedule(); }
+}
+async function drawDetail(run, pg, gen) {
+  let m = 0.25, dd = DPR(), b, w, h; // a bit more than the screen, so a small move stays sharp
+  for (;;) {
+    b = viewBox(pg, scroller.clientWidth * m, scroller.clientHeight * m); w = (b.x1 - b.x0) * pg.cssW; h = (b.y1 - b.y0) * pg.cssH;
+    if (w * h * dd * dd <= 7e6) break;
+    if (m > 0) m = m > 0.13 ? 0.12 : 0; else dd *= 0.9;
   }
+  if (w < 1 || h < 1) return;
+  b.z = V.z; run.pg = pg; run.box = b;
+  const cv = document.createElement('canvas'); cv.width = Math.ceil(w * dd); cv.height = Math.ceil(h * dd);
+  const ctx = cv.getContext('2d', { alpha: false }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const x = b.x0 * pg.cssW * dd, y = b.y0 * pg.cssH * dd;
+  try {
+    pg.dtask = penFirst(pg.p.render({ canvasContext: ctx, viewport: pg.p.getViewport({ scale: pg.s * dd }), transform: [1, 0, 0, 1, -x, -y] }));
+    await pg.dtask.promise;
+  } catch (e) { cv.width = 0; if (e?.name !== 'RenderingCancelledException') console.warn(e); return; } finally { pg.dtask = null; }
+  if (gen !== V.gen || !pg.el || !pg.base) { cv.width = 0; return; }
+  Object.assign(cv.style, { left: b.x0 * 100 + '%', top: b.y0 * 100 + '%', width: (b.x1 - b.x0) * 100 + '%', height: (b.y1 - b.y0) * 100 + '%' });
+  const old = pg.detail; pg.el.insertBefore(cv, pg.base.nextSibling); pg.detail = cv; pg.sharp = b;
+  if (old) { old.width = 0; old.remove(); }
 }
 scroller.addEventListener('scroll', () => schedule(), { passive: true });
 let lastW = 0;
@@ -914,7 +1004,7 @@ new ResizeObserver(() => {
   const w = scroller.clientWidth;
   if (w === lastW) { sizeInk(); schedule(); return; }
   lastW = w;
-  commitNeat();
+  endPinch(); commitNeat();
   const c = toContent(scroller.getBoundingClientRect().left, scroller.getBoundingClientRect().top);
   const pg = pageAt(c.x, c.y), u = toU(pg, c);
   layout();
@@ -988,8 +1078,10 @@ let pinch = null, pan = null, inertia = 0, lastTap = null;
 const capture = (e) => { try { inkCv.setPointerCapture(e.pointerId); } catch {} };
 // a thumb is 9-14 mm wide here (50-80 px): 45 px threw it away and a pinch became one finger. The second finger of a pinch may be wider still.
 const isPalm = (e) => Math.max(e.width, e.height) > (touches.size === 1 ? 110 : 80);
-let lastHover = 0; // the pen floating over the glass = he is writing, a hand next to it is not a finger
-const penRecently = () => penDown || Date.now() - lastPenAt < 700 || Date.now() - lastHover < 400;
+let hoverX = 0, hoverY = 0, lastHover = 0; // the pen floating over the glass = he is writing, a hand next to it is not a finger
+const penRecently = (e) => penDown || Date.now() - lastPenAt < 700 || (Date.now() - lastHover < 400 && !(e && farFromPen(e)));
+/** the pen only floats and this finger is well above it or well to the left: not the writing hand */
+const farFromPen = (e) => e.clientY < hoverY - 150 || e.clientX < hoverX - 250;
 /** pen down or just lifted: nothing heavy may run, the pen comes first */
 const penBusy = () => penDown || Date.now() - lastPenAt < 900;
 /** a pdf.js drawing job stops between its small steps while the pen is busy */
@@ -1001,7 +1093,7 @@ inkCv.addEventListener('pointerdown', (e) => {
   cancelAnimationFrame(inertia); hidePops();
   if (e.pointerType === 'pen') {
     penDown = true; lastPenAt = Date.now();
-    touches.clear(); pinch = null; pan = null; // a pen landing cancels any finger pan or pinch (palm already on the glass)
+    endPinch(); touches.clear(); pan = null; // a pen landing cancels any finger pan or pinch (palm already on the glass)
     if (drawState) { if (drawState.pen) { clearTimeout(drawState.holdT); drawState = null; } else endDraw(); }
     if (eraseState) endErase();
     capture(e);
@@ -1016,7 +1108,7 @@ inkCv.addEventListener('pointerdown', (e) => {
     return;
   }
   // touch
-  if (penRecently() || isPalm(e)) return;
+  if (penRecently(e) || isPalm(e)) return;
   capture(e);
   touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (touches.size === 1) {
@@ -1025,28 +1117,20 @@ inkCv.addEventListener('pointerdown', (e) => {
   } else if (touches.size === 2) {
     if (drawState && !drawState.pen) { clearTimeout(drawState.holdT); drawState = null; schedule(); } // second finger = zoom, not ink
     if (eraseState && !eraseState.pen) endErase(); // keep what was erased undoable
-    pan = null;
-    const [a, b] = [...touches.values()];
-    pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, z0: V.z, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    pan = null; startPinch();
   }
 });
 inkCv.addEventListener('pointermove', (e) => {
-  if (e.pointerType === 'pen') lastHover = Date.now();
+  if (e.pointerType === 'pen') { lastHover = Date.now(); hoverX = e.clientX; hoverY = e.clientY; }
   if (drawState && drawState.id === e.pointerId) { addPoints(e); return; }
   if (eraseState && eraseState.id === e.pointerId) { moveErase(e); return; }
   if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pinch && touches.size >= 2) {
-      const [a, b] = [...touches.values()];
-      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1, mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      zoomTo(pinch.z0 * d / pinch.d0, mx, my);
-      scroller.scrollLeft -= mx - pinch.mx; scroller.scrollTop -= my - pinch.my; pinch.mx = mx; pinch.my = my;
-      return;
-    }
+    if (pinch) { if (e.pointerId === pinch.idA || e.pointerId === pinch.idB) movePinch(); return; }
   }
   if (pan && pan.id === e.pointerId) {
     scroller.scrollLeft = pan.sl - (e.clientX - pan.x); scroller.scrollTop = pan.st - (e.clientY - pan.y);
-    pan.hist.push([e.timeStamp, e.clientX, e.clientY]); if (pan.hist.length > 6) pan.hist.shift();
+    pan.hist.push([e.timeStamp, e.clientX, e.clientY]); while (pan.hist.length > 2 && e.timeStamp - pan.hist[0][0] > 100) pan.hist.shift();
   }
 });
 function endPointer(e) {
@@ -1055,14 +1139,14 @@ function endPointer(e) {
   if (eraseState && eraseState.id === e.pointerId) endErase();
   if (e.pointerType === 'touch') {
     touches.delete(e.pointerId);
-    if (touches.size < 2) pinch = null;
+    if (pinch && (e.pointerId === pinch.idA || e.pointerId === pinch.idB)) { endPinch(); if (touches.size >= 2) startPinch(); }
     if (pan && pan.id === e.pointerId) {
       const moved = Math.hypot(e.clientX - pan.x0, e.clientY - pan.y0);
-      if (moved < 10 && e.timeStamp - pan.t0 < 300) handleTap(e); else fling(pan);
+      if (e.type === 'pointercancel') { /* the system took the finger: stay where we are */ } else if (moved < 10 && e.timeStamp - pan.t0 < 300) handleTap(e); else if (!pan.after) fling(pan, e.timeStamp);
       pan = null;
     } else if (touches.size === 1 && !pinch) {
       const [id, p] = [...touches.entries()][0];
-      pan = { id, x: p.x, y: p.y, sl: scroller.scrollLeft, st: scroller.scrollTop, hist: [], x0: -999, y0: -999, t0: 0 };
+      pan = { id, x: p.x, y: p.y, sl: scroller.scrollLeft, st: scroller.scrollTop, hist: [], x0: -999, y0: -999, t0: 0, after: true }; // the finger left over after a zoom may move the sheet, but never throws it
     }
   } else if (pan && pan.id === e.pointerId) pan = null;
 }
@@ -1070,20 +1154,26 @@ inkCv.addEventListener('pointerup', endPointer);
 inkCv.addEventListener('pointercancel', endPointer);
 inkCv.addEventListener('contextmenu', (e) => e.preventDefault());
 
-function fling(p) {
+function fling(p, up) {
   const h = p.hist; if (h.length < 2) return;
-  const [t0, x0, y0] = h[0], [t1, x1, y1] = h[h.length - 1]; const dt = t1 - t0; if (dt <= 0 || dt > 120) return;
-  let vx = (x1 - x0) / dt * 16, vy = (y1 - y0) / dt * 16;
-  const step = () => {
-    scroller.scrollLeft -= vx; scroller.scrollTop -= vy; vx *= 0.94; vy *= 0.94;
-    if (Math.abs(vx) + Math.abs(vy) > 0.6) inertia = requestAnimationFrame(step);
+  const [t0, x0, y0] = h[0], [t1, x1, y1] = h[h.length - 1], dt = t1 - t0; if (dt < 8 || up - t1 > 60) return; // the finger stood still before it lifted
+  const lim = (v) => Math.max(-6, Math.min(6, v)); let vx = lim((x1 - x0) / dt), vy = lim((y1 - y0) / dt); // px per ms
+  if (Math.abs(vy) > 2 * Math.abs(vx)) vx = 0; else if (Math.abs(vx) > 2 * Math.abs(vy)) vy = 0;
+  if (Math.hypot(vx, vy) < 0.15) return;
+  let x = scroller.scrollLeft, y = scroller.scrollTop, last = performance.now();
+  const step = (now) => {
+    const d = Math.min(50, Math.max(0, now - last)); last = now;
+    x -= vx * d; y -= vy * d; const f = Math.exp(-d / 400); vx *= f; vy *= f;
+    x = Math.max(0, Math.min(scroller.scrollWidth - scroller.clientWidth, x)); y = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, y));
+    scroller.scrollLeft = x; scroller.scrollTop = y;
+    if (Math.hypot(vx, vy) > 0.03) inertia = requestAnimationFrame(step);
   };
   inertia = requestAnimationFrame(step);
 }
 function handleTap(e) { // double tap with a finger: zoom in on the spot / back to fit
   const now = e.timeStamp;
   if (lastTap && now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
-    lastTap = null; zoomTo(V.z > 1.2 ? 1 : 2.5, e.clientX, e.clientY);
+    lastTap = null; if (V.z > 1.2) wholeSheet(pageAt(0, toContent(e.clientX, e.clientY).y).i); else zoomTo(2.5, e.clientX, e.clientY);
   } else lastTap = { t: now, x: e.clientX, y: e.clientY };
 }
 inkCv.addEventListener('wheel', (e) => {
@@ -1133,7 +1223,7 @@ function addPoints(e) {
   if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; drawLive(); const l = performance.now() - ts; if (l >= 0 && l < 500) { V.lat.push(l); if (V.lat.length > 400) V.lat.shift(); } });
 }
 window.__trLagReset = () => { V.lat.length = 0; };
-window.__trState = () => ({ open: V.open, z: +V.z.toFixed(3), cur: V.cur, pages: V.pages.length, strokes: V.ink ? Object.values(V.ink.pages || {}).reduce((n, a) => n + (a?.length || 0), 0) : 0, notes: V.ink ? Object.keys(V.ink.notes || {}).length : 0, tool: V.tool, sl: scroller.scrollLeft, st: scroller.scrollTop, pack: !!V.head, packDone: !!V.packDone, packMB: +(V.packN / 1e6).toFixed(1), sizeOk: V.pages.every((p) => !p.vp || (Math.abs(p.vp.width - p.w) < 0.6 && Math.abs(p.vp.height - p.h) < 0.6)), pdf: !!V.doc, pdfPages: V.pages.filter((p) => p.p).length, openMs: window.__trOpenMs || 0, pics: document.querySelectorAll('img.base').length, details: V.pages.filter((p) => p.detail && p.detail.style.display !== 'none').length }); // read-only, for the pad test
+window.__trState = () => ({ open: V.open, z: +V.z.toFixed(3), cur: V.cur, pages: V.pages.length, strokes: V.ink ? Object.values(V.ink.pages || {}).reduce((n, a) => n + (a?.length || 0), 0) : 0, notes: V.ink ? Object.keys(V.ink.notes || {}).length : 0, tool: V.tool, sl: scroller.scrollLeft, st: scroller.scrollTop, pack: !!V.head, packDone: !!V.packDone, packMB: +(V.packN / 1e6).toFixed(1), sizeOk: V.pages.every((p) => !p.vp || (Math.abs(p.vp.width - p.w) < 0.6 && Math.abs(p.vp.height - p.h) < 0.6)), pdf: !!V.doc, pdfPages: V.pages.filter((p) => p.p).length, openMs: window.__trOpenMs || 0, docMs: window.__trDocMs || 0, full: !!V.bytes, sharp: visiblePages().filter((p) => p.base && p.cssW * DPR() > p.baseW * 1.15).every((p) => coversView(p.sharp, p)), left: V.pages[V.cur]?.left, pinch: !!pinch, pics: document.querySelectorAll('img.base').length, details: V.pages.filter((p) => p.detail && p.detail.style.display !== 'none').length }); // read-only, for the pad test
 window.__trLag = () => { const a = [...V.lat].sort((m, n) => m - n); return a.length ? { n: a.length, median: +a[a.length >> 1].toFixed(1), p95: +a[Math.floor(a.length * 0.95)].toFixed(1) } : null; };
 
 function act(a) { V.undo.push(a); V.redo.length = 0; }
@@ -1588,6 +1678,7 @@ async function renderThumb(i) {
 }
 async function buildOutline() {
   const ol = $('outline'); ol.innerHTML = '';
+  if (V.head && !V.bytes) { ol.innerHTML = '<div class="empty" style="padding:24px 16px">The bookmarks are still loading. Use Pages.</div>'; return; }
   let items = null; try { items = await V.doc.getOutline(); } catch {}
   const rows = [];
   const walk = async (list, depth) => { for (const it of list || []) {
@@ -1599,11 +1690,24 @@ async function buildOutline() {
   if (!rows.length) { ol.innerHTML = '<div class="empty" style="padding:24px 16px">This file has no bookmarks. Use Pages.</div>'; return; }
   ol.innerHTML = rows.map((r) => `<button class="ol" type="button" data-p="${r.page ?? ''}" style="padding-left:${16 + r.depth * 18}px">${esc(r.title)}<span class="pg">${r.page != null ? esc(V.pages[r.page]?.label || r.page + 1) : ''}</span></button>`).join('');
 }
-function goPage(i) { const pg = V.pages[i]; if (!pg) return; V.jumpTo = i; clearTimeout(V.jumpT); V.jumpT = setTimeout(() => { V.jumpTo = null; }, 600); scroller.scrollTop = pg.top - V.GAP / 2; scroller.scrollLeft = Math.max(0, pg.left - V.M); schedule(); }
-$('sheets').onclick = () => { hidePops(); $('drawer').hidden = !$('drawer').hidden; markThumb(); document.querySelector('.thumb.cur')?.scrollIntoView({ block: 'center' }); };
-$('drawer-close').onclick = () => ($('drawer').hidden = true);
-$('thumbs').addEventListener('click', (e) => { const b = e.target.closest('.thumb'); if (b) { goPage(+b.dataset.i); $('drawer').hidden = true; } });
-$('outline').addEventListener('click', (e) => { const b = e.target.closest('.ol'); if (b && b.dataset.p !== '') { goPage(+b.dataset.p); $('drawer').hidden = true; } });
+function goPage(i) { wholeSheet(i); }
+const turn = (d) => { hidePops(); const i = (V.jumpTo ?? V.cur) + d; if (V.pages[i]) goPage(i); };
+$('pg-prev').onclick = () => turn(-1);
+$('pg-next').onclick = () => turn(1);
+$('zoomfit').onclick = () => wholeSheet(V.cur);
+let backWatch = null; // the pad's own Back closes the sheets list first, not the drawing
+function showDrawer(on) {
+  const was = !$('drawer').hidden; $('drawer').hidden = !on;
+  if (on && !was) {
+    markThumb(); document.querySelector('.thumb.cur')?.scrollIntoView({ block: 'center' });
+    try { backWatch = new CloseWatcher(); backWatch.onclose = () => { backWatch = null; showDrawer(false); }; } catch { backWatch = null; }
+  } else if (!on) { const w = backWatch; backWatch = null; if (w) { w.onclose = null; w.destroy(); } }
+}
+$('page-ind').onclick = () => $('sheets').onclick();
+$('sheets').onclick = () => { hidePops(); showDrawer($('drawer').hidden); };
+$('drawer-close').onclick = () => showDrawer(false);
+$('thumbs').addEventListener('click', (e) => { const b = e.target.closest('.thumb'); if (b) { goPage(+b.dataset.i); showDrawer(false); } });
+$('outline').addEventListener('click', (e) => { const b = e.target.closest('.ol'); if (b && b.dataset.p !== '') { goPage(+b.dataset.p); showDrawer(false); } });
 document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => {
   document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x === t));
   $('thumbs').hidden = t.dataset.tab !== 'pages'; $('outline').hidden = t.dataset.tab !== 'marks';
@@ -1632,7 +1736,7 @@ $('sendsheet').addEventListener('click', (e) => { if (e.target.id === 'sendsheet
 $('send-go').onclick = async () => {
   const prog = $('send-progress'); prog.hidden = false; $('send-go').disabled = true; $('send-cancel').disabled = true; sending = true;
   try {
-    if (!V.bytes) { prog.textContent = 'Getting the full drawing first'; if (!V.pdfP) throw new Error('The full drawing is not on this pad yet'); await V.pdfP; if (!V.bytes || !V.pages.every((pg) => pg.vp)) throw new Error('The full drawing is not on this pad yet'); }
+    if (!V.bytes || !V.pages.every((pg) => pg.vp)) { prog.textContent = 'Getting the full drawing first'; if (!V.pdfP) throw new Error('The full drawing is not on this pad yet'); await V.pdfP; if (!V.bytes || !V.pages.every((pg) => pg.vp)) throw new Error('The full drawing is not on this pad yet'); }
     prog.textContent = 'Putting your marks into the PDF';
     const item = V.item; let saved = true;
     try { await saveInkNow(); } catch { saved = false; }
