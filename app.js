@@ -621,6 +621,8 @@ async function openItem(it) {
     V.ink = await loadInk(it); V.inkReady = true;
     if (gen !== V.gen) return;
     DB.get('meta', it.id).then((m) => DB.put('meta', it.id, { ...(m || {}), openedAt: Date.now() })).catch(() => {});
+    if (it.mirror) await findLight(it);
+    if (gen !== V.gen) return;
     if (hasPack(it) && await openPack(it, gen)) { // light pictures on screen at once; the full drawing follows quietly (zoom detail, sending)
       V.pdfP = loadPdf(it, gen); V.pdfP.catch((e) => { if (gen === V.gen && !(e instanceof NeedSignIn)) console.warn('full drawing', e); });
       return;
@@ -671,6 +673,21 @@ async function loadPdf(it, gen) {
 }
 
 /* ---------------------------------------------------------------- light packs: one small file of page pictures (MSI/Surface lightpages.py) */
+/** a show-folder file has its light pack in Tryfer Pad/_light under its own id (the file in the show folder is never touched) */
+async function findLight(it) {
+  if (it.ap?.light) return;
+  const m = (await DB.get('meta', it.id)) || {};
+  let l = m.light && m.light.md5 === it.md5 ? m.light : null;
+  if (!l && navigator.onLine) {
+    try {
+      const ask = Drive.json('/files?q=' + Drive.q(`name='${it.id}.trp' and trashed=false`) + '&fields=files(id,appProperties)');
+      const r = await Promise.race([ask, new Promise((_, no) => setTimeout(() => no(new Error('slow')), 4000))]);
+      const f = (r.files || []).find((x) => x.appProperties?.md5 === it.md5); if (f) l = { id: f.id, md5: it.md5 };
+      if (l) { const n = (await DB.get('meta', it.id)) || {}; await DB.put('meta', it.id, { ...n, light: l }); }
+    } catch (e) { if (e instanceof NeedSignIn) throw e; console.warn('light pack', e); }
+  }
+  if (l) it.ap = { ...it.ap, light: l.id, lightMd5: l.md5 };
+}
 const hasPack = (it) => !!(it.ap?.light && it.ap.lightMd5 && it.ap.lightMd5 === it.md5);
 function packHead(buf, n) {
   if (n < 12) return null;
@@ -825,6 +842,7 @@ async function queueBase() {
         want = order.find((pg) => !pg.base && V.packDone && pg.p);
       } else want = order.find((pg) => pg.p && (!pg.base || pg.baseW < V.fitW * DPR() * 0.95 && pg.baseW < maxBaseW(pg)));
       if (!want) break;
+      if (penBusy() && !vis.includes(want)) { setTimeout(() => schedule(), 600); break; } // pages out of view can wait
       await renderBase(want);
     }
     // free far pages (keep memory low on the pad)
@@ -855,13 +873,14 @@ async function renderBase(pg) {
   cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
   const ctx = cv.getContext('2d', { alpha: false }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
   try {
-    pg.task = pg.p.render({ canvasContext: ctx, viewport: vp }); await pg.task.promise;
+    pg.task = penFirst(pg.p.render({ canvasContext: ctx, viewport: vp })); await pg.task.promise;
   } catch (e) { if (e?.name === 'RenderingCancelledException') return; throw e; } finally { pg.task = null; }
   if (pg.base) { pg.base.width = 0; pg.base.remove(); }
   pg.el.insertBefore(cv, pg.el.firstChild); pg.base = cv; pg.baseW = W;
 }
 async function renderDetails() {
   if (!V.open) return;
+  if (penBusy()) { clearTimeout(detailT); detailT = setTimeout(renderDetails, 300); return; }
   const d = DPR(), gen = V.gen;
   for (const pg of visiblePages()) {
     const needW = pg.cssW * d;
@@ -869,6 +888,8 @@ async function renderDetails() {
     const x0 = Math.max(0, scroller.scrollLeft - pg.left), y0 = Math.max(0, scroller.scrollTop - pg.top);
     const x1 = Math.min(pg.cssW, scroller.scrollLeft + scroller.clientWidth - pg.left), y1 = Math.min(pg.cssH, scroller.scrollTop + scroller.clientHeight - pg.top);
     if (x1 <= x0 || y1 <= y0) continue;
+    const key = [V.z, pg.cssW, x0, y0, x1, y1].map(Math.round).join() + '|' + V.z;
+    if (pg.detail && pg.detailKey === key) { pg.detail.style.display = ''; continue; } // already sharp here: a pen stroke does not draw the page again
     let dd = d; while ((x1 - x0) * (y1 - y0) * dd * dd > 12e6) dd *= 0.8;
     const vp = pg.p.getViewport({ scale: pg.s * dd });
     const cv = document.createElement('canvas');
@@ -877,13 +898,13 @@ async function renderDetails() {
     pg.dtask?.cancel();
     const z = V.z;
     try {
-      pg.dtask = pg.p.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -x0 * dd, -y0 * dd] });
+      pg.dtask = penFirst(pg.p.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -x0 * dd, -y0 * dd] }));
       await pg.dtask.promise;
     } catch (e) { if (e?.name === 'RenderingCancelledException') continue; console.warn(e); continue; } finally { pg.dtask = null; }
     if (gen !== V.gen || z !== V.z) return;
     Object.assign(cv.style, { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' });
     if (pg.detail) { pg.detail.width = 0; pg.detail.remove(); }
-    pg.el.insertBefore(cv, pg.base.nextSibling); pg.detail = cv;
+    pg.el.insertBefore(cv, pg.base.nextSibling); pg.detail = cv; pg.detailKey = key;
   }
 }
 scroller.addEventListener('scroll', () => schedule(), { passive: true });
@@ -965,8 +986,14 @@ const touches = new Map();
 let pinch = null, pan = null, inertia = 0, lastTap = null;
 
 const capture = (e) => { try { inkCv.setPointerCapture(e.pointerId); } catch {} };
-const isPalm = (e) => (e.width > 45 || e.height > 45);
-const penRecently = () => penDown || Date.now() - lastPenAt < 700;
+// a thumb is 9-14 mm wide here (50-80 px): 45 px threw it away and a pinch became one finger. The second finger of a pinch may be wider still.
+const isPalm = (e) => Math.max(e.width, e.height) > (touches.size === 1 ? 110 : 80);
+let lastHover = 0; // the pen floating over the glass = he is writing, a hand next to it is not a finger
+const penRecently = () => penDown || Date.now() - lastPenAt < 700 || Date.now() - lastHover < 400;
+/** pen down or just lifted: nothing heavy may run, the pen comes first */
+const penBusy = () => penDown || Date.now() - lastPenAt < 900;
+/** a pdf.js drawing job stops between its small steps while the pen is busy */
+const penFirst = (task) => { task.onContinue = (go) => { const wait = () => (penBusy() ? setTimeout(wait, 120) : go()); wait(); }; return task; };
 const fingerDraws = () => V.finger && Date.now() - lastPenAt > 8000;
 
 inkCv.addEventListener('pointerdown', (e) => {
@@ -1004,6 +1031,7 @@ inkCv.addEventListener('pointerdown', (e) => {
   }
 });
 inkCv.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'pen') lastHover = Date.now();
   if (drawState && drawState.id === e.pointerId) { addPoints(e); return; }
   if (eraseState && eraseState.id === e.pointerId) { moveErase(e); return; }
   if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
