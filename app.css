@@ -334,3 +334,4 @@ textarea:focus{outline:2px solid var(--teal-hi);outline-offset:-2px}
 .delbtn{padding:0 12px;margin-right:8px}
 .delgo{background:#c0392b;border-color:#c0392b}
 .item.mother{opacity:.55}
+.item.mother .pdf::after{content:attr(data-ext)}

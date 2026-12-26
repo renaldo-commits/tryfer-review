@@ -103,3 +103,26 @@ export function fileShow(items) {
   current.sort(packOrder); old.sort(newer);
   return { current, old };
 }
+
+// A show folder on the pad.
+// He sees the newest of each drawing, newest first; older ones, computer files and old folders sit behind one button.
+/** never on his pad: our own working files and folders */
+export const HIDE_RE = /^(\.|~\$|_?claude|z_deleted$)/i;
+/** folders that hold old work */
+export const OLD_DIR_RE = /^(_|z_)|^(old|archive|archived|superseded)\b/i;
+/** money papers: kept out of the way in a drawings folder */
+export const PAPER_RE = /payment|invoice|receipt|quot(e|ation)|remittance|statement|^xxxx\d+/i;
+/** the day a file belongs to: the date in its name, but never later than the day it was saved (a show date in a name is not a file date) */
+export function fileDay(f) {
+  const mod = (f.modified || '').slice(0, 10), n = nameDate(f.name, f.modified);
+  return n && (!mod || n <= mod) ? n : mod || n;
+}
+export function folderView(items) {
+  const { current, old } = fileShow(items);
+  const byDay = (a, b) => { const x = fileDay(a), y = fileDay(b); return x !== y ? (y < x ? -1 : 1) : newer(a, b); };
+  current.sort(byDay); old.sort(byDay);
+  if (current.length <= 6) return { now: current, older: old };
+  const top = Date.parse(fileDay(current[0])), now = [], late = [];
+  current.forEach((f, i) => { (i < 3 || (i < 8 && top - Date.parse(fileDay(f)) <= 14 * 864e5) ? now : late).push(f); });
+  return { now, older: [...late, ...old].sort(byDay) };
+}

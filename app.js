@@ -2,7 +2,7 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
 import { CONFIG } from './config.js';
 import { smooth, smoothNeat, autoStraight, levelGroup, recognize, straightenHL, neatGroup, plen } from './neat.js';
-import { fileShow } from './filing.js';
+import { fileShow, folderView, PAPER_RE, HIDE_RE, OLD_DIR_RE } from './filing.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 const PDF_OPTS = { standardFontDataUrl: './vendor/standard_fonts/', isEvalSupported: false };
@@ -407,7 +407,7 @@ async function renderList() {
 }
 /** EP's Drive folder for a show, browsed live from Drive (read only): folders, PDFs, Google Docs/Sheets/Slides and pictures open in the pen view */
 const Mirror = (() => {
-  const cache = new Map(); let path = [], pathShow = '';
+  const cache = new Map(); let path = [], pathShow = '', more = false, last = null;
   const OPEN = /^(application\/pdf|image\/(jpeg|png)|application\/vnd\.google-apps\.(document|spreadsheet|presentation|drawing))$/;
   const kind = (f) => (f.mimeType === 'application/vnd.google-apps.folder' ? 'dir' : OPEN.test(f.mimeType) ? 'open' : 'other');
   const nat = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
@@ -424,25 +424,49 @@ const Mirror = (() => {
       ap: {}, show: S.key, mirror: true, mime: f.mimeType, where: path.map((p) => p.name).join(' / ') };
   }
   async function render(S, gen, outbox, cachedIds) {
-    if (pathShow !== S.key) { path = [{ id: S.ep.folder, name: S.ep.folderName || S.key }]; pathShow = S.key; }
+    last = [S, gen, outbox, cachedIds];
+    if (pathShow !== S.key) { path = [{ id: S.ep.folder, name: S.ep.folderName || S.key }]; pathShow = S.key; more = false; }
     const here = path[path.length - 1];
     let files;
     try { files = await list(here.id); }
     catch (e) { if (gen === listGen && $('mirror')) $('mirror').innerHTML = `<div class="empty">${esc(e instanceof NeedSignIn ? 'Google is not connected on this pad' : e.message)}</div>`; return; }
     if (gen !== listGen || !$('mirror')) return;
-    files = files.filter((f) => !/^(\.|~\$|_claude|z_deleted$)/i.test(f.name)); // our own working folders stay off his pad
-    const dirs = files.filter((f) => kind(f) === 'dir').sort((a, b) => (a.name[0] === '_') - (b.name[0] === '_') || nat(a, b)), docs = files.filter((f) => kind(f) !== 'dir').sort(nat);
+    files = files.filter((f) => !HIDE_RE.test(f.name)); // our own working files and folders stay off his pad
+    const allDirs = files.filter((f) => kind(f) === 'dir').sort(nat), dirs = allDirs.filter((d) => !OLD_DIR_RE.test(d.name)), oldDirs = allDirs.filter((d) => OLD_DIR_RE.test(d.name));
+    const comp = files.filter((f) => kind(f) === 'other').sort((a, b) => (b.modifiedTime || '').localeCompare(a.modifiedTime || ''));
+    const items = files.filter((f) => kind(f) === 'open').map((f) => asItem(f, S)); for (const it of items) H.mirror.set(it.id, it);
+    const drawings = /design|drawing/i.test(here.name), paper = drawings ? items.filter((f) => PAPER_RE.test(f.name)) : [];
+    const view = folderView(items.filter((f) => !paper.includes(f))), older = [];
+    for (const it of view.older) { const m = (await DB.get('meta', it.id)) || {}; (m.inkCount && !inkSent(m) ? view.now : older).push(it); } // marks not sent yet stay in sight
+    const dirHtml = (d) => `<button class="mdir" data-dir="${esc(d.id)}" data-n="${esc(d.name)}" type="button"><span class="fico"></span><span class="fname">${esc(d.name)}</span></button>`;
+    const ext = (n) => ((/\.([a-z0-9]{1,5})$/i.exec(n) || [])[1] || 'file').toUpperCase();
     let html = `<div class="crumbs">${path.map((p, i) => `<button class="crumb ${i === path.length - 1 ? 'on' : ''}" data-crumb="${i}" type="button">${esc(i ? p.name : 'Show folder')}</button>`).join('<span class="sep">›</span>')}</div>`;
-    for (const d of dirs) html += `<button class="mdir" data-dir="${esc(d.id)}" data-n="${esc(d.name)}" type="button"><span class="fico"></span><span class="fname">${esc(d.name)}</span></button>`;
-    for (const f of docs) {
-      if (kind(f) === 'open') { const it = asItem(f, S); H.mirror.set(it.id, it); html += await itemHtml(it, outbox, cachedIds); }
-      else html += `<div class="item mother"><span class="pdf"></span><span class="main"><div class="name">${esc(f.name)}</div><div class="meta">Opens on a computer${f.size ? ' · ' + esc(fmtSize(+f.size)) : ''}</div></span></div>`;
+    let fileHtml = ''; for (const it of view.now) fileHtml += await itemHtml(it, outbox, cachedIds);
+    const dirsHtml = dirs.map(dirHtml).join('');
+    html += path.length === 1 ? dirsHtml + fileHtml : fileHtml + dirsHtml; // inside a folder the newest drawings come first
+    const rest = older.length + paper.length + comp.length + oldDirs.length;
+    if (rest) html += `<button id="mirrormore" class="oldtoggle" type="button">${more ? 'Hide' : 'Show'} older and other files (${rest})</button>`;
+    if (rest && more) {
+      if (older.length) html += '<div class="sub-head">Older</div>';
+      for (const it of older) html += await itemHtml(it, outbox, cachedIds);
+      html += oldDirs.map(dirHtml).join('');
+      if (paper.length) html += '<div class="sub-head">Quotes and payments</div>';
+      for (const it of paper) html += await itemHtml(it, outbox, cachedIds);
+      if (comp.length) html += '<div class="sub-head">Computer files</div>';
+      for (const f of comp) html += `<div class="item mother"><span class="pdf" data-ext="${esc(ext(f.name))}"></span><span class="main"><div class="name">${esc(f.name)}</div><div class="meta">Opens on a computer${f.size ? ' · ' + esc(fmtSize(+f.size)) : ''}</div></span></div>`;
     }
-    if (!dirs.length && !docs.length) html += '<div class="empty">This folder is empty.</div>';
-    if (gen === listGen && $('mirror')) $('mirror').innerHTML = html;
+    if (!files.length) html += '<div class="empty">This folder is empty.</div>';
+    if (gen === listGen && $('mirror')) { $('mirror').innerHTML = html; $('mirror').style.opacity = ''; }
   }
-  function into(id, name) { path.push({ id, name }); renderList(); }
-  function up(i) { path = path.slice(0, i + 1); renderList(); }
+  /** only the show folder is drawn again, so the page stays where he is */
+  async function redraw(top) {
+    if (!last || last[1] !== listGen || !$('mirror')) return renderList();
+    $('mirror').style.opacity = '.5'; await render(...last);
+    if (top) $('mirror')?.previousElementSibling?.scrollIntoView({ block: 'start' });
+  }
+  function into(id, name) { path.push({ id, name }); more = false; redraw(true); }
+  function up(i) { path = path.slice(0, i + 1); more = false; redraw(true); }
+  function toggle() { more = !more; redraw(false); }
   /** the file's bytes as a PDF: PDFs as they are, Google Docs/Sheets/Slides exported, pictures put on a page */
   async function bytes(it) {
     if (it.mime.startsWith('application/vnd.google-apps.')) return Drive.exportPdf(it.id);
@@ -454,7 +478,7 @@ const Mirror = (() => {
     pdf.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
     return new Uint8Array(await pdf.save());
   }
-  return { render, into, up, bytes };
+  return { render, into, up, toggle, bytes };
 })();
 function needSignInHtml(e) {
   const why = e?.message === 'expired' ? 'The Google connection for this pad has ended.' : 'This pad is not connected to Google yet.';
@@ -487,6 +511,7 @@ $('list').addEventListener('click', (e) => {
   if (f) { H.show = f.dataset.show; H.openOld = false; H.nf = ''; localStorage.setItem('tr.show', H.show); renderList(); $('list').scrollTop = 0; return; }
   if (H.tab === 'shows') {
     const d = e.target.closest('.mdir'); if (d) { Mirror.into(d.dataset.dir, d.dataset.n); return; }
+    if (e.target.closest('#mirrormore')) { Mirror.toggle(); return; }
     const c = e.target.closest('.crumb'); if (c) { Mirror.up(+c.dataset.crumb); return; }
     const n = e.target.closest('[data-note]');
     if (n) {
