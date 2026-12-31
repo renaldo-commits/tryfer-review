@@ -13,6 +13,7 @@ self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) =
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   if (e.request.method === 'POST' && u.href.split('?')[0] === new URL('marked', self.registration.scope).href) { // XPPen Notes > Share > Flat PDF > Review
+    if (/^https?:/.test(e.request.referrer) && new URL(e.request.referrer).origin !== location.origin) { e.respondWith(Response.redirect('./', 303)); return; } // another web page, not the pad's share list
     e.respondWith((async () => {
       const c = await caches.open('tr-marked|keep'); let n = 0;
       for (const f of (await e.request.formData()).getAll('pdf').slice(0, 5)) if (f.size) await c.put(`marked-${Date.now()}-${n++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name) } }));

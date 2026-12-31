@@ -1767,10 +1767,19 @@ const Marked = (() => {
     return job;
   }
   // any web page or app can post a file to /marked, so nothing leaves before he taps the drawing it belongs to
-  const pick = (all, hits, name) => new Promise((res) => {
+  async function picture(bytes) { // page 1 as received, so he sees what goes out
+    const cv = $('mk-pic'); cv.hidden = true;
+    try {
+      const doc = await pdfjs.getDocument({ data: bytes.slice(0), ...PDF_OPTS }).promise, pg = await doc.getPage(1), v = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: Math.min(1200 / v.width, 1200 / v.height) });
+      cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+      await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise; cv.hidden = false;
+      const n = doc.numPages; doc.destroy(); return n;
+    } catch (e) { console.warn('no picture', e); return 0; }
+  }
+  const pick = (all, hits, name, pages) => new Promise((res) => {
     const list = hits.length ? hits : all;
     $('mk-head').textContent = hits.length === 1 ? 'Send your notes back?' : 'Which drawing is this?';
-    $('mk-name').textContent = hits.length === 1 ? 'Back from XPPen Notes. They go to:' : name; $('marksheet').hidden = false;
+    $('mk-name').textContent = 'Received: ' + name + (pages > 1 ? ', ' + pages + ' pages' : pages ? '' : ' (no picture of it)'); $('marksheet').hidden = false;
     $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn ${hits.length === 1 ? 'btn-send' : 'btn-ghost'}" type="button" data-i="${i}">${hits.length === 1 ? 'Send: ' : ''}${esc(x.name)}${hits.length > 1 ? ' (' + esc(x.item.show || 'Diary') + ', ' + esc(x.at.slice(0, 10)) + ')' : ''}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>';
     const done = (v) => { $('marksheet').hidden = true; res(v); };
     $('mk-list').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) done(list[+b.dataset.i]); };
@@ -1781,7 +1790,7 @@ const Marked = (() => {
     for (const key of await c.keys()) {
       const r = await c.match(key), name = decodeURIComponent(r.headers.get('x-name') || 'note.pdf'), bytes = new Uint8Array(await r.arrayBuffer());
       if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') { await c.delete(key); toast('That was not a PDF. In XPPen Notes pick Share > Flat PDF.', 6000); continue; }
-      const list = await known(), x = await pick(list, find(list, name), name);
+      const list = await known(), x = await pick(list, find(list, name), name, await picture(bytes));
       if (!x) { await c.delete(key); toast('Not sent. The note is still in XPPen Notes.', 5000); continue; }
       const job = await send(x, bytes); await c.delete(key); // safe in the outbox from here on
       if (!navigator.onLine) { toast('Offline: your notes go out by themselves when the wifi is back.', 5000); continue; }
