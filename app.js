@@ -1767,30 +1767,40 @@ const Marked = (() => {
     return job;
   }
   // any web page or app can post a file to /marked, so nothing leaves before he taps the drawing it belongs to
-  async function picture(bytes) { // page 1 as received, so he sees what goes out
-    const cv = $('mk-pic'); cv.hidden = true;
+  async function picture(bytes, key, st) { // the pages as received: tap for the next one. Resolves to the page count, 0 = could not be shown
+    const cv = $('mk-pic'), mark = 'tr.mk:' + key, tries = +(localStorage.getItem(mark) || 0);
+    if (tries > 1) return 0; // this file stopped the page twice: do not open it again
+    localStorage.setItem(mark, tries + 1);
+    const task = pdfjs.getDocument({ data: bytes.slice(0), ...PDF_OPTS }); st.task = task;
+    const show = async (doc, i) => {
+      const pg = await doc.getPage(i), v = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: Math.min(1200 / v.width, 1200 / v.height) }), t = document.createElement('canvas');
+      t.width = Math.round(vp.width); t.height = Math.round(vp.height); await pg.render({ canvasContext: t.getContext('2d'), viewport: vp }).promise;
+      if (st.over) return; cv.width = t.width; cv.height = t.height; cv.getContext('2d').drawImage(t, 0, 0); cv.hidden = false;
+    };
     try {
-      const doc = await pdfjs.getDocument({ data: bytes.slice(0), ...PDF_OPTS }).promise, pg = await doc.getPage(1), v = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: Math.min(1200 / v.width, 1200 / v.height) });
-      cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
-      await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise; cv.hidden = false;
-      const n = doc.numPages; doc.destroy(); return n;
-    } catch (e) { console.warn('no picture', e); return 0; }
+      const work = (async () => { const doc = await task.promise; await show(doc, 1); return doc; })(); work.catch(() => {});
+      const doc = await Promise.race([work, new Promise((r, no) => setTimeout(() => no(new Error('too slow')), 30000))]);
+      let i = 1, busy = false; cv.onclick = async () => { if (busy || doc.numPages < 2) return; busy = true; try { await show(doc, i % doc.numPages + 1); i = i % doc.numPages + 1; $('mk-name').textContent = st.line(i, doc.numPages); } catch (e) { toast('That page could not be shown', 3000); } busy = false; };
+      return doc.numPages;
+    } catch (e) { console.warn('no picture', e); task.destroy(); return 0; } finally { localStorage.removeItem(mark); }
   }
-  const pick = (all, hits, name, pages) => new Promise((res) => {
-    const list = hits.length ? hits : all;
-    $('mk-head').textContent = hits.length === 1 ? 'Send your notes back?' : 'Which drawing is this?';
-    $('mk-name').textContent = 'Received: ' + name + (pages > 1 ? ', ' + pages + ' pages' : pages ? '' : ' (no picture of it)'); $('marksheet').hidden = false;
-    $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn ${hits.length === 1 ? 'btn-send' : 'btn-ghost'}" type="button" data-i="${i}">${hits.length === 1 ? 'Send: ' : ''}${esc(x.name)}${hits.length > 1 ? ' (' + esc(x.item.show || 'Diary') + ', ' + esc(x.at.slice(0, 10)) + ')' : ''}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>';
-    const done = (v) => { $('marksheet').hidden = true; res(v); };
-    $('mk-list').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) done(list[+b.dataset.i]); };
+  const pick = (all, hits, name, bytes, key) => new Promise((res) => {
+    const list = hits.length ? hits : all, one = hits.length === 1, st = { over: false, task: null, line: (i, n) => 'Received: ' + name + (n > 1 ? ' - page ' + i + ' of ' + n + ', tap it for the next' : '') };
+    $('mk-head').textContent = one ? 'Check the page, then send it back' : 'Which drawing is this?';
+    $('mk-name').textContent = 'Received: ' + name + ' - opening the page'; $('mk-pic').hidden = true; $('mk-pic').onclick = null;
+    const buttons = (seen, off) => { $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn ${one && seen ? 'btn-send' : 'btn-ghost'}" type="button" data-i="${i}"${off ? ' disabled' : ''}>${one ? (seen ? 'Send: ' : 'Send without seeing it: ') : ''}${esc(x.name)}${hits.length > 1 ? ' (' + esc(x.item.show || 'Diary') + ', ' + esc(x.at.slice(0, 10)) + ')' : ''}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>'; };
+    const done = (v) => { st.over = true; $('marksheet').hidden = true; $('mk-pic').onclick = null; st.task?.destroy(); localStorage.removeItem('tr.mk:' + key); res(v); };
+    $('mk-list').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b && !b.disabled) done(list[+b.dataset.i]); };
     $('mk-cancel').onclick = () => done(null);
+    buttons(true, true); $('marksheet').hidden = false; // Do not send works from the first moment
+    picture(bytes, key, st).then((n) => { if (st.over) return; $('mk-name').textContent = n ? st.line(1, n) : 'Received: ' + name + ' - this page could not be shown. Look at it in XPPen Notes first.'; buttons(n > 0, false); });
   });
   async function take() {
     const c = await caches.open(BOX);
     for (const key of await c.keys()) {
       const r = await c.match(key), name = decodeURIComponent(r.headers.get('x-name') || 'note.pdf'), bytes = new Uint8Array(await r.arrayBuffer());
       if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') { await c.delete(key); toast('That was not a PDF. In XPPen Notes pick Share > Flat PDF.', 6000); continue; }
-      const list = await known(), x = await pick(list, find(list, name), name, await picture(bytes));
+      const list = await known(), x = await pick(list, find(list, name), name, bytes, new URL(key.url).pathname);
       if (!x) { await c.delete(key); toast('Not sent. The note is still in XPPen Notes.', 5000); continue; }
       const job = await send(x, bytes); await c.delete(key); // safe in the outbox from here on
       if (!navigator.onLine) { toast('Offline: your notes go out by themselves when the wifi is back.', 5000); continue; }
