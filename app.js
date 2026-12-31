@@ -1758,7 +1758,7 @@ const Marked = (() => {
   const known = async () => { const out = []; for (const id of await DB.keys('meta')) { const m = await DB.get('meta', id); if (m?.xp) out.push(m.xp); } return out.sort((a, b) => b.at.localeCompare(a.at)); };
   const find = (list, name) => { const n = norm(name); return list.filter((x) => norm(x.name) === n); };
   async function send(x, bytes) {
-    const it = x.item, at = new Date().toISOString(), job = { id: it.id, name: it.name, bytes, at, inkAt: at };
+    const it = x.item, at = new Date().toISOString(), job = { id: it.id, name: it.name, bytes, at, inkAt: at, marked: true };
     if (it.diary) { job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: false }; job.text = (await paperText(it, bytes, true)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: personal'); }
     else if (it.paper) { job.paper = { show: it.show, heading: it.heading || '', meet: isMeet(it) }; job.text = await paperText(it, bytes, true); }
     else if (it.mirror) { const h = ((window.__trTestHead ? 'PAD TEST ' : '') + 'Notes on ' + it.name.replace(/\.pdf$/i, '')).slice(0, 100); job.name = 'NOTES - ' + it.name; job.paper = { show: it.show, heading: h }; job.text = [`heading: ${h}`, `show: ${it.show}`, `date: ${ymdL(new Date())}`, '', `File: ${it.where} / ${it.name.replace(/\.pdf$/i, '')}`, 'Written in XPPen Notes - see the PDF.'].join('\n') + '\n'; }
@@ -1877,8 +1877,10 @@ async function sendJobNow(job) {
     if (!job.name.startsWith('NOTES - ')) try { await fileToShowFolder(job); } catch (e) { console.warn('show folder copy', e); } // a copy in the show's own Drive folder
   } else await Drive.upload(job.name, job.bytes, F.back, { reviewOf: job.id });
   await DB.delIf('outbox', job.id, (j) => j.at === job.at);
-  const meta = (await DB.get('meta', job.id)) || {}; meta.sentDone = new Date().toISOString(); meta.sentAt = meta.sentDone;
-  if (!meta.sentInkAt || (job.inkAt || '') > meta.sentInkAt) meta.sentInkAt = job.inkAt || meta.sentDone;
+  const meta = (await DB.get('meta', job.id)) || {}, still = job.marked && meta.inkCount && !inkSent(meta); // marks made on the page here are not in a copy that came back from XPPen Notes
+  meta.sentDone = new Date().toISOString(); meta.sentAt = meta.sentDone;
+  if (still) meta.sentInkAt = meta.sentInkAt || '0'; // so they stay 'not sent'
+  else if (!meta.sentInkAt || (job.inkAt || '') > meta.sentInkAt) meta.sentInkAt = job.inkAt || meta.sentDone;
   await DB.put('meta', job.id, meta);
 }
 let flushing = false;
