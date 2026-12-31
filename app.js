@@ -1756,7 +1756,7 @@ const Marked = (() => {
   const BOX = 'tr-marked|keep'; // filled by sw.js when XPPen Notes shares a PDF to Review
   const norm = (s) => s.toLowerCase().replace(/\.pdf$/, '').replace(/(\s*\(\d+\))+$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
   const known = async () => { const out = []; for (const id of await DB.keys('meta')) { const m = await DB.get('meta', id); if (m?.xp) out.push(m.xp); } return out.sort((a, b) => b.at.localeCompare(a.at)); };
-  const find = (list, name) => { const n = norm(name); return list.find((x) => norm(x.name) === n) || null; };
+  const find = (list, name) => { const n = norm(name); return list.filter((x) => norm(x.name) === n); };
   async function send(x, bytes) {
     const it = x.item, at = new Date().toISOString(), job = { id: it.id, name: it.name, bytes, at, inkAt: at };
     if (it.diary) { job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: false }; job.text = (await paperText(it, bytes, true)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: personal'); }
@@ -1766,9 +1766,12 @@ const Marked = (() => {
     await DB.put('outbox', job.id, job);
     return job;
   }
-  const pick = (list, name) => new Promise((res) => {
-    $('mk-name').textContent = name; $('marksheet').hidden = false;
-    $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn btn-ghost" type="button" data-i="${i}">${esc(x.name)}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>';
+  // any web page or app can post a file to /marked, so nothing leaves before he taps the drawing it belongs to
+  const pick = (all, hits, name) => new Promise((res) => {
+    const list = hits.length ? hits : all;
+    $('mk-head').textContent = hits.length === 1 ? 'Send your notes back?' : 'Which drawing is this?';
+    $('mk-name').textContent = hits.length === 1 ? 'Back from XPPen Notes. They go to:' : name; $('marksheet').hidden = false;
+    $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn ${hits.length === 1 ? 'btn-send' : 'btn-ghost'}" type="button" data-i="${i}">${hits.length === 1 ? 'Send: ' : ''}${esc(x.name)}${hits.length > 1 ? ' (' + esc(x.item.show || 'Diary') + ', ' + esc(x.at.slice(0, 10)) + ')' : ''}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>';
     const done = (v) => { $('marksheet').hidden = true; res(v); };
     $('mk-list').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) done(list[+b.dataset.i]); };
     $('mk-cancel').onclick = () => done(null);
@@ -1778,7 +1781,7 @@ const Marked = (() => {
     for (const key of await c.keys()) {
       const r = await c.match(key), name = decodeURIComponent(r.headers.get('x-name') || 'note.pdf'), bytes = new Uint8Array(await r.arrayBuffer());
       if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') { await c.delete(key); toast('That was not a PDF. In XPPen Notes pick Share > Flat PDF.', 6000); continue; }
-      const list = await known(), x = find(list, name) || await pick(list, name);
+      const list = await known(), x = await pick(list, find(list, name), name);
       if (!x) { await c.delete(key); toast('Not sent. The note is still in XPPen Notes.', 5000); continue; }
       const job = await send(x, bytes); await c.delete(key); // safe in the outbox from here on
       if (!navigator.onLine) { toast('Offline: your notes go out by themselves when the wifi is back.', 5000); continue; }

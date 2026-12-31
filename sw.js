@@ -12,10 +12,10 @@ self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && mine(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
-  if (e.request.method === 'POST' && u.origin === location.origin && u.pathname.endsWith('/marked')) { // XPPen Notes > Share > Flat PDF > Review
+  if (e.request.method === 'POST' && u.href.split('?')[0] === new URL('marked', self.registration.scope).href) { // XPPen Notes > Share > Flat PDF > Review
     e.respondWith((async () => {
       const c = await caches.open('tr-marked|keep'); let n = 0;
-      for (const f of (await e.request.formData()).getAll('pdf')) if (f.size) await c.put(`marked-${Date.now()}-${n++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name) } }));
+      for (const f of (await e.request.formData()).getAll('pdf').slice(0, 5)) if (f.size) await c.put(`marked-${Date.now()}-${n++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name) } }));
       return Response.redirect('./?marked=1', 303);
     })());
     return;
