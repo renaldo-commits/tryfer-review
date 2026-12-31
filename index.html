@@ -72,6 +72,16 @@
   </div>
 </section>
 
+<!-- a marked copy came back from XPPen Notes under a name we do not know -->
+<div id="marksheet" class="sheet marksheet" hidden>
+  <div class="sheet-card">
+    <div class="sheet-head"><span class="kicker">Which drawing is this?</span></div>
+    <p id="mk-name" class="send-summary"></p>
+    <div id="mk-list" class="mk-list"></div>
+    <div class="send-actions"><button id="mk-cancel" class="btn btn-ghost" type="button">Do not send</button></div>
+  </div>
+</div>
+
 <!-- VIEWER -->
 <section id="viewer" class="screen" hidden>
   <header class="bar view-bar">
@@ -91,6 +101,7 @@
       <button id="pg-next" class="icon-btn" type="button" aria-label="Next sheet"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
     </div>
     <button id="del" class="btn btn-ghost delbtn" type="button" hidden>Delete</button>
+    <button id="xp" class="btn btn-send" type="button" hidden>Write in XPPen</button>
     <button id="send" class="btn btn-send" type="button">Send notes</button>
   </header>
 
@@ -203,6 +214,17 @@
       <div class="send-actions">
         <button id="del-cancel" class="btn btn-ghost" type="button">Cancel</button>
         <button id="del-go" class="btn btn-send delgo" type="button">Delete</button>
+      </div>
+    </div>
+  </div>
+  <!-- already in XPPen Notes -->
+  <div id="xpsheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head"><span class="kicker">XPPen Notes</span></div>
+      <p id="xp-summary" class="send-summary"></p>
+      <div class="send-actions">
+        <button id="xp-new" class="btn btn-ghost" type="button">New clean copy</button>
+        <button id="xp-open" class="btn btn-send" type="button">Open XPPen Notes</button>
       </div>
     </div>
   </div>

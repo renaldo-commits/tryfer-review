@@ -318,6 +318,7 @@ async function itemHtml(it, outbox, cachedIds, opts = {}) {
   if (outbox.has(it.id)) chips.push('<span class="chip wait">Waiting to send</span>');
   if (S.fresh && !it.old) chips.push('<span class="chip sent">New version</span>');
   if (meta.inkCount && !inkSent(meta)) chips.push(`<span class="chip unsent">${meta.inkCount} marks not sent</span>`);
+  if (onPad && meta.xp && !((meta.sentDone || '') > meta.xp.at)) chips.push('<span class="chip">In XPPen Notes</span>');
   if (cachedIds.has(it.id)) chips.push('<span class="chip">On this pad</span>');
   if (opts.show) chips.unshift(`<span class="chip show">${esc(it.show)}</span>`);
   const track = (S.sent || S.got || S.fixed) ? `<div class="track">
@@ -616,9 +617,9 @@ async function openItem(it) {
   $('send').textContent = it.diary ? 'Save' : 'Send notes'; $('del').hidden = !canDelete(it);
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
   pagesEl.innerHTML = ''; V.pages = []; V.item = it; V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
-  V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0;
+  V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0; V.xp = null; xpKnow(); xpBar();
   try {
-    V.ink = await loadInk(it); V.inkReady = true;
+    V.ink = await loadInk(it); V.inkReady = true; xpBar();
     if (gen !== V.gen) return;
     DB.get('meta', it.id).then((m) => DB.put('meta', it.id, { ...(m || {}), openedAt: Date.now() })).catch(() => {});
     if (it.mirror) await findLight(it);
@@ -656,7 +657,7 @@ async function loadPdf(it, gen) {
     }
   }
   if (gen !== V.gen) return;
-  V.bytes = rec.bytes; V.md5 = rec.md5 || it.md5;
+  V.bytes = rec.bytes; V.md5 = rec.md5 || it.md5; xpBar();
   if (stale && countInk(V.ink)) setTimeout(() => toast('This file was updated since your marks. Your marks are kept on the same pages.', 5000), 400);
   const doc = await pdfjs.getDocument({ data: rec.bytes.slice(0), ...PDF_OPTS }).promise;
   if (gen !== V.gen) { doc.destroy(); return; }
@@ -747,7 +748,7 @@ function closeViewer() {
   const saved = saveInkNow();
   for (const pg of V.pages) { pg.task?.cancel?.(); pg.dtask?.cancel?.(); }
   V.doc?.destroy(); V.doc = null; V.pages = []; V.pack = null; V.head = null; pagesEl.innerHTML = '';
-  showDrawer(false); $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; Snap.off(); hidePops();
+  showDrawer(false); $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; $('xpsheet').hidden = true; Snap.off(); hidePops();
   $('viewer').hidden = true; $('home').hidden = false;
   saved.catch(() => {}).finally(() => { if (!V.open) V.inkReady = false; renderList(); applyUpdate(); });
 }
@@ -1091,6 +1092,7 @@ const fingerDraws = () => V.finger && Date.now() - lastPenAt > 8000;
 inkCv.addEventListener('pointerdown', (e) => {
   if (!V.open || !V.pages.length) return;
   cancelAnimationFrame(inertia); hidePops();
+  if (e.pointerType === 'pen' && penOff()) { capture(e); pan = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: scroller.scrollLeft, st: scroller.scrollTop, hist: [] }; return; } // the pen moves the sheet, writing happens in XPPen Notes
   if (e.pointerType === 'pen') {
     penDown = true; lastPenAt = Date.now();
     endPinch(); touches.clear(); pan = null; // a pen landing cancels any finger pan or pinch (palm already on the glass)
@@ -1390,7 +1392,7 @@ setFinger(); updateRail();
 /* ink persistence - kept per file id, so a new version or a resend never loses marks */
 let saveT = 0;
 function inkCount() { return countInk(V.ink); }
-function inkChanged() { clearTimeout(saveT); saveT = setTimeout(saveInkNow, 400); markThumbInk(); }
+function inkChanged() { xpBar(); clearTimeout(saveT); saveT = setTimeout(saveInkNow, 400); markThumbInk(); }
 async function saveInkNow() {
   clearTimeout(saveT); if (!V.item || !V.inkReady) return;
   const id = V.item.id, name = V.item.name, show = V.item.show, ink = V.ink, n = inkCount(), md5 = V.md5; if (!ink) return;
@@ -1713,6 +1715,82 @@ document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => {
   $('thumbs').hidden = t.dataset.tab !== 'pages'; $('outline').hidden = t.dataset.tab !== 'marks';
 }));
 
+/* ---------------------------------------------------------------- the pen on the note pad is XPPen Notes */
+// Renaldo 31 Dec 2026: "Tryfer review on note taker must use xppen the rest of the functions should stay as is!!!",
+// "well managed and not messy". Out: the PDF goes to XPPen Notes named after the show and drawing, one note per drawing
+// (meta.xp remembers it). Back: XPPen's Share > Flat PDF > Review; matched by name and sent like any other notes.
+let onPad = ls('tr.xp', '0') === '1';
+navigator.userAgentData?.getHighEntropyValues?.(['model']).then((h) => { if (h.model) { onPad = h.model === 'MNP1095'; localStorage.setItem('tr.xp', onPad ? '1' : '0'); } }).catch(() => {});
+const XP_MAX = 48e6; // Chrome shares 50 MB at most
+const xpFits = () => !V.bytes || V.bytes.byteLength < XP_MAX;
+/** a drawing on the pad has one pen: XPPen Notes. His own note pages keep the page pen as well. */
+const penOff = () => onPad && !!V.item && !V.item.paper && !V.item.diary && xpFits();
+const xpName = (it) => { const n = it.name.replace(/\.pdf$/i, ''), s = it.diary || it.paper || n.toLowerCase().includes(it.show.toLowerCase()) ? '' : it.show + ' - '; return (s + n).replace(/[\\/:*?"<>|]+/g, '-').slice(0, 110).trim(); };
+function xpBar() {
+  const on = onPad && !!V.item && xpFits(), b = $('xp');
+  $('viewer').classList.toggle('xp', penOff());
+  b.hidden = !on; b.disabled = !V.bytes; b.textContent = !V.bytes ? 'Getting drawing' : penOff() ? 'Write in XPPen' : 'XPPen';
+  $('send').hidden = penOff() && !countInk(V.ink);
+}
+async function xpShare() {
+  const it = V.item, name = xpName(it); $('xpsheet').hidden = true;
+  try { await navigator.share({ files: [new File([V.bytes], name + '.pdf', { type: 'application/pdf' })] }); }
+  catch (e) { if (e.name !== 'AbortError') toast('XPPen Notes did not open: ' + e.message, 5000); return; }
+  const meta = (await DB.get('meta', it.id)) || {}, { id, show, heading, modified, paper, diary, mirror, meet, topic, diaryId, where } = it;
+  meta.xp = { at: new Date().toISOString(), name, md5: V.md5 || '', item: { id, name: it.name, show, heading, modified, paper, diary, mirror, meet, topic, diaryId, where } };
+  await DB.put('meta', it.id, meta);
+}
+$('xp').onclick = async () => {
+  if (!V.bytes) return;
+  commitNeat(); hidePops();
+  if (!V.xp || (V.xp.md5 || '') !== (V.md5 || '')) return xpShare().then(xpKnow);
+  $('xp-summary').innerHTML = `This one is already in XPPen Notes as<br><b>${esc(V.xp.name)}</b>`;
+  $('xpsheet').hidden = false;
+};
+const xpKnow = async () => { const it = V.item; if (!it) return; const m = await DB.get('meta', it.id); if (V.item === it) V.xp = m?.xp || null; };
+$('xp-new').onclick = () => xpShare().then(xpKnow);
+$('xp-open').onclick = () => { $('xpsheet').hidden = true; location.href = 'intent://notes#Intent;scheme=tryferpad;package=za.co.tryfer.pad;end'; };
+$('xpsheet').addEventListener('click', (e) => { if (e.target.id === 'xpsheet') $('xpsheet').hidden = true; });
+
+const Marked = (() => {
+  const BOX = 'tr-marked|keep'; // filled by sw.js when XPPen Notes shares a PDF to Review
+  const norm = (s) => s.toLowerCase().replace(/\.pdf$/, '').replace(/(\s*\(\d+\))+$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const known = async () => { const out = []; for (const id of await DB.keys('meta')) { const m = await DB.get('meta', id); if (m?.xp) out.push(m.xp); } return out.sort((a, b) => b.at.localeCompare(a.at)); };
+  const find = (list, name) => { const n = norm(name); return list.find((x) => norm(x.name) === n) || null; };
+  async function send(x, bytes) {
+    const it = x.item, at = new Date().toISOString(), job = { id: it.id, name: it.name, bytes, at, inkAt: at };
+    if (it.diary) { job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: false }; job.text = (await paperText(it, bytes, true)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: personal'); }
+    else if (it.paper) { job.paper = { show: it.show, heading: it.heading || '', meet: isMeet(it) }; job.text = await paperText(it, bytes, true); }
+    else if (it.mirror) { const h = ((window.__trTestHead ? 'PAD TEST ' : '') + 'Notes on ' + it.name.replace(/\.pdf$/i, '')).slice(0, 100); job.name = 'NOTES - ' + it.name; job.paper = { show: it.show, heading: h }; job.text = [`heading: ${h}`, `show: ${it.show}`, `date: ${ymdL(new Date())}`, '', `File: ${it.where} / ${it.name.replace(/\.pdf$/i, '')}`, 'Written in XPPen Notes - see the PDF.'].join('\n') + '\n'; }
+    if (it.paper || it.diary) await DB.put('files', it.id, { bytes, md5: '', name: it.name, at: Date.now() }); // his own page now shows what he wrote
+    await DB.put('outbox', job.id, job);
+    return job;
+  }
+  const pick = (list, name) => new Promise((res) => {
+    $('mk-name').textContent = name; $('marksheet').hidden = false;
+    $('mk-list').innerHTML = list.slice(0, 8).map((x, i) => `<button class="btn btn-ghost" type="button" data-i="${i}">${esc(x.name)}</button>`).join('') || '<p class="send-summary">No drawing was sent to XPPen Notes from here yet.</p>';
+    const done = (v) => { $('marksheet').hidden = true; res(v); };
+    $('mk-list').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) done(list[+b.dataset.i]); };
+    $('mk-cancel').onclick = () => done(null);
+  });
+  async function take() {
+    const c = await caches.open(BOX);
+    for (const key of await c.keys()) {
+      const r = await c.match(key), name = decodeURIComponent(r.headers.get('x-name') || 'note.pdf'), bytes = new Uint8Array(await r.arrayBuffer());
+      if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') { await c.delete(key); toast('That was not a PDF. In XPPen Notes pick Share > Flat PDF.', 6000); continue; }
+      const list = await known(), x = find(list, name) || await pick(list, name);
+      if (!x) { await c.delete(key); toast('Not sent. The note is still in XPPen Notes.', 5000); continue; }
+      const job = await send(x, bytes); await c.delete(key); // safe in the outbox from here on
+      if (!navigator.onLine) { toast('Offline: your notes go out by themselves when the wifi is back.', 5000); continue; }
+      toast('Sending your notes on ' + x.item.name.replace(/\.pdf$/i, ''), 60000);
+      try { await sendJob(job); toast('Your notes on ' + x.item.name.replace(/\.pdf$/i, '') + ' are sent to ' + (x.item.diary ? 'your Diary' : x.item.show), 6000); }
+      catch (e) { toast('Your notes are kept and go out by themselves (' + e.message + ')', 6000); }
+    }
+    if (!V.open) renderList();
+  }
+  return { take };
+})();
+
 /* ---------------------------------------------------------------- send: flatten ink into the PDF, upload to 2 MY NOTES BACK */
 let sending = false;
 $('send').onclick = () => {
@@ -1966,16 +2044,16 @@ function mirrorText(item, heading) {
   out.push(...toLatin(typed).replace(/☐/g, '[ ]').replace(/☑/g, '[x]').replace(/•/g, '-').split('\n').filter((l) => l.trim()));
   return out.join('\n') + '\n';
 }
-async function paperText(item, flatBytes) {
+async function paperText(item, flatBytes, back = false) { // back = written in XPPen Notes: read every page
   const d = new Date(item.modified), ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const out = [`heading: ${item.heading || ''}`, `show: ${item.show}`, `date: ${ymd}`, ''];
   // typed lines: tick boxes as '[ ]' / '[x]' - EP turns ONLY '[x]' lines into a to-do, everything else stays note text
-  const typed = Object.keys(V.ink.notes).sort((a, b) => a - b).map((k) => V.ink.notes[k]).filter(Boolean).join('\n');
+  const typed = back ? '' : Object.keys(V.ink.notes).sort((a, b) => a - b).map((k) => V.ink.notes[k]).filter(Boolean).join('\n');
   out.push(...toLatin(typed).replace(/☐/g, '[ ]').replace(/☑/g, '[x]').replace(/•/g, '-').split('\n').filter((l) => l.trim()));
   try {
     const doc = await pdfjs.getDocument({ data: flatBytes.slice(0), ...PDF_OPTS }).promise;
-    for (const pg of V.pages) {
-      if (!(V.ink.pages[pg.i]?.length)) continue;
+    for (const pg of back ? Array.from({ length: doc.numPages }, (_, i) => ({ i })) : V.pages) {
+      if (!back && !(V.ink.pages[pg.i]?.length)) continue;
       const page = await doc.getPage(pg.i + 1), vp = page.getViewport({ scale: 2 });
       const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
       await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
@@ -2452,4 +2530,6 @@ const Diary = (() => {
     setInterval(() => navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {}), 10 * 60000);
   }
   if (new URLSearchParams(location.search).has('idle')) Idle.show();
+  if (new URLSearchParams(location.search).has('marked')) history.replaceState(null, '', location.pathname);
+  Marked.take().catch((e) => { console.warn('marked copy', e); toast('Your marked copy is kept here, it could not be read yet: ' + e.message, 6000); });
 })();

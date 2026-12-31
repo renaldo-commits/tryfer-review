@@ -1,5 +1,5 @@
 // Tryfer Review offline shell. Bump VERSION on every release (one version = one set of files).
-const VERSION = 'tr-v32';
+const VERSION = 'tr-v33';
 // one cache per install scope, so the test copy (/next/) and the live app never delete each other's files
 const SCOPE = self.registration.scope, CACHE = VERSION + '|' + SCOPE;
 const mine = (k) => k.endsWith('|' + SCOPE) || (!k.includes('|') && !SCOPE.includes('/next/'));
@@ -12,6 +12,14 @@ self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && mine(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
+  if (e.request.method === 'POST' && u.origin === location.origin && u.pathname.endsWith('/marked')) { // XPPen Notes > Share > Flat PDF > Review
+    e.respondWith((async () => {
+      const c = await caches.open('tr-marked|keep'); let n = 0;
+      for (const f of (await e.request.formData()).getAll('pdf')) if (f.size) await c.put(`marked-${Date.now()}-${n++}`, new Response(f, { headers: { 'x-name': encodeURIComponent(f.name) } }));
+      return Response.redirect('./?marked=1', 303);
+    })());
+    return;
+  }
   if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.endsWith('/__devtoken')) return; // Drive and Google sign-in go straight to the network
   // network first (a new version shows at once, all files from one version), the saved copy when there is no wifi
   e.respondWith((async () => {

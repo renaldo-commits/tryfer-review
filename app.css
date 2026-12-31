@@ -343,3 +343,8 @@ textarea:focus{outline:2px solid var(--teal-hi);outline-offset:-2px}
 .delgo{background:#c0392b;border-color:#c0392b}
 .item.mother{opacity:.55}
 .item.mother .pdf::after{content:attr(data-ext)}
+/* the pad: drawings are written on in XPPen Notes, so the page pen is away */
+.xp #rail [data-tool],.xp #neat,.xp #undo,.xp #redo,.xp #finger,.xp .rail-sep{display:none}
+.marksheet{position:fixed;z-index:50}
+.mk-list{display:flex;flex-direction:column;gap:10px;margin:14px 0}
+.mk-list .btn{text-align:left;white-space:normal;padding:12px 16px;letter-spacing:.03em}
