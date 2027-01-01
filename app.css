@@ -47,6 +47,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .btn-send{background:var(--teal);border-color:var(--teal);color:#fff}
 .btn-send:active{background:var(--teal-hi)}
 .btn:disabled{opacity:.4}
+.dbtn.on{border-color:var(--teal-hi);color:var(--teal-hi)}
 .icon-btn{width:var(--tap);height:var(--tap);display:grid;place-items:center;border:0;background:transparent;flex:none}
 .icon-btn svg{width:28px;height:28px;fill:none;stroke:var(--off);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .icon-btn:active{background:var(--panel)}

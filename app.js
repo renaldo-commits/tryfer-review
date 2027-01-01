@@ -564,6 +564,7 @@ const V = {
   finger: false, // finger-draws lasts for one file only; a saved setting left the drawing unmovable
   ink: { pages: {}, notes: {} }, undo: [], redo: [], cur: 0, open: false, gen: 0, lat: [],
 };
+const viewState = V;
 const scroller = $('scroller'), pagesEl = $('pages'), inkCv = $('ink');
 let inkCtx = inkCv.getContext('2d', { desynchronized: true }) || inkCv.getContext('2d');
 
@@ -616,7 +617,7 @@ async function openItem(it) {
   $('doc-name').textContent = it.name.replace(/\.pdf$/i, ''); $('doc-show').textContent = it.diary ? 'Diary - ' + it.show : it.show;
   $('send').textContent = it.diary ? 'Save' : 'Send notes'; $('del').hidden = !canDelete(it);
   $('loading').hidden = false; $('loading-text').textContent = 'Opening';
-  pagesEl.innerHTML = ''; V.pages = []; V.item = it; V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
+  pagesEl.innerHTML = ''; V.pages = []; V.item = it; diaryBar(); V.inkReady = false; V.ink = { pages: {}, notes: {} }; V.open = true; V.undo = []; V.redo = []; V.lastInk = null; V.z = 1; neatQ = null; const gen = ++V.gen;
   V.pack = null; V.packN = 0; V.packDone = false; V.head = null; V.bytes = null; V.doc = null; V.md5 = it.md5; V.pdfP = null; V.t0 = performance.now(); V.tFirst = 0; V.xp = null; xpKnow(); xpBar();
   try {
     V.ink = await loadInk(it); V.inkReady = true; xpBar();
@@ -739,7 +740,7 @@ async function openPack(it, gen) {
 }
 
 let updReady = false;
-function applyUpdate() { if (updReady && !V.open && !sending) location.reload(); }
+function applyUpdate() { if (updReady && !V.open && !sending && !Auto.busy()) location.reload(); }
 function closeViewer() {
   if (!V.open) return;
   if (sending) { history.pushState({ v: 1 }, ''); toast('Sending - one moment, then Back.'); return; }
@@ -750,7 +751,7 @@ function closeViewer() {
   V.doc?.destroy(); V.doc = null; V.pages = []; V.pack = null; V.head = null; pagesEl.innerHTML = '';
   showDrawer(false); $('notesheet').hidden = true; $('sendsheet').hidden = true; $('snapsheet').hidden = true; $('xpsheet').hidden = true; Snap.off(); hidePops();
   $('viewer').hidden = true; $('home').hidden = false;
-  saved.catch(() => {}).finally(() => { if (!V.open) V.inkReady = false; renderList(); applyUpdate(); });
+  saved.catch(() => {}).finally(() => { if (!V.open) V.inkReady = false; renderList(); Auto.run().finally(applyUpdate); });
 }
 $('back').onclick = () => { if (!$('drawer').hidden) showDrawer(false); else history.back(); };
 addEventListener('popstate', () => { if (V.open) closeViewer(); });
@@ -1815,15 +1816,33 @@ const Marked = (() => {
 
 /* ---------------------------------------------------------------- send: flatten ink into the PDF, upload to 2 MY NOTES BACK */
 let sending = false;
-$('send').onclick = () => {
+const diaryBar = () => { const it = V.item, d = !!it?.diary; $('todaily').hidden = !d; $('toep').hidden = !(d && it.show && it.show !== 'Personal'); $('todaily').classList.toggle('on', !!it?.toDaily); $('todaily').textContent = (it?.toDaily ? '✓ ' : '') + 'Daily'; };
+$('todaily').onclick = async () => {
+  const it = V.item; if (!it?.diary) return;
+  it.toDaily = !it.toDaily; diaryBar(); await DB.put('kv', 'diary', { items: H.diary }); await DB.put('kv', 'diaryremote', { items: H.diaryRemote });
+  await saveInkNow().catch(() => {});
+  const m = (await DB.get('meta', it.id)) || {}; m.redo = new Date().toISOString(); await DB.put('meta', it.id, m); // saved again with the new choice when he leaves the page
+  toast(it.toDaily ? 'This page goes to your Daily by itself, about 10 minutes after you stop writing.' : 'This page no longer goes to your Daily. Lines already there stay.', 4500);
+};
+$('toep').onclick = () => openSend();
+$('send').onclick = async () => {
+  if (!V.pages.length) return; if (!V.item.diary) return openSend();
+  const it = V.item; if (sending) return;
+  commitNeat(); hidePops();
+  if (!inkCount()) { toast('Nothing written yet.'); return; }
+  $('send').disabled = true;
+  try { await saveInkNow(); if (!navigator.onLine) throw new Error('offline'); await Auto.now(it); toast('Saved to your Diary'); }
+  catch (e) { console.warn('save', e); toast(e instanceof NeedSignIn ? 'Google is not connected on this pad. Your page is kept here.' : 'Kept on this pad. It saves by itself when the wifi is back.', 5000); }
+  finally { $('send').disabled = false; }
+};
+const openSend = () => {
   if (!V.pages.length) return;
   commitNeat(); hidePops();
   const marked = V.pages.filter((pg) => hasInk(pg.i)).length, notes = Object.keys(V.ink.notes).length;
-  sendEp = false; const se = $('send-ep'); se.classList.remove('on');
-  se.hidden = !(V.item.diary && V.item.show !== 'Personal'); se.textContent = 'Also put it in ' + (V.item.show || '') + ' notes in EP';
-  sendDaily = !!(V.item.diary && V.item.toDaily); $('send-daily').hidden = !V.item.diary; dailyLabel(); // remembers his choice for this entry
-  $('send-go').textContent = V.item.diary ? 'Save' : 'Send';
-  if (V.item.diary) $('send-summary').innerHTML = (marked ? `<b>${marked}</b> ${marked === 1 ? 'page' : 'pages'} written. ` : 'Nothing written yet. ') + 'It saves to your <b>Diary</b> - only you see it.';
+  sendEp = !!V.item.diary; $('send-ep').hidden = true; // in the diary this sheet only opens from the EP button
+  sendDaily = !!(V.item.diary && V.item.toDaily); $('send-daily').hidden = true; // remembers his choice for this entry
+  $('send-go').textContent = 'Send';
+  if (V.item.diary) $('send-summary').innerHTML = (marked ? `<b>${marked}</b> ${marked === 1 ? 'page' : 'pages'} written. ` : 'Nothing written yet. ') + `A copy goes to <b>${esc(V.item.show)}</b> notes in EP.`;
   else $('send-summary').innerHTML = marked
     ? `<b>${marked}</b> ${marked === 1 ? 'page has' : 'pages have'} marks${notes ? `, <b>${notes}</b> typed ${notes === 1 ? 'note' : 'notes'}` : ''}.<br>${V.item.mirror ? `It goes to <b>${esc(V.item.show)}</b> in EP as notes on <b>${esc(V.item.name)}</b>. The file in the show folder is not changed.` : `It goes back as <b>${esc(V.item.name)}</b>.`}`
     : 'There are no marks on this file yet. Send it anyway?';
@@ -1831,9 +1850,6 @@ $('send').onclick = () => {
   $('sendsheet').hidden = false;
 };
 let sendEp = false, sendDaily = false;
-const dailyLabel = () => { const b = $('send-daily'); b.classList.toggle('on', sendDaily); b.textContent = (sendDaily ? '✓ ' : '') + 'Also put it in my Daily'; };
-$('send-daily').onclick = () => { sendDaily = !sendDaily; dailyLabel(); };
-$('send-ep').onclick = () => { sendEp = !sendEp; $('send-ep').classList.toggle('on', sendEp); $('send-ep').textContent = (sendEp ? '✓ ' : '') + 'Also put it in ' + (V.item.show || '') + ' notes in EP'; };
 $('send-cancel').onclick = () => ($('sendsheet').hidden = true);
 $('sendsheet').addEventListener('click', (e) => { if (e.target.id === 'sendsheet' && !$('send-go').disabled) $('sendsheet').hidden = true; });
 $('send-go').onclick = async () => {
@@ -1885,15 +1901,71 @@ async function sendJobNow(job) {
   meta.sentDone = new Date().toISOString(); meta.sentAt = meta.sentDone;
   if (still) meta.sentInkAt = meta.sentInkAt || '0'; // so they stay 'not sent'
   else if (!meta.sentInkAt || (job.inkAt || '') > meta.sentInkAt) meta.sentInkAt = job.inkAt || meta.sentDone;
+  if (meta.redo && meta.redo === job.redo) delete meta.redo;
   await DB.put('meta', job.id, meta);
 }
+/* auto save for the diary (Renaldo 1 Jan 2027: "Auto save ???", "app is broken keep on bringing this screen up"): a page saves
+ * itself when he leaves it, when the calendar comes up or when the screen goes off, never while the pen is writing. It works
+ * from what the pad keeps, so a page left unsaved earlier is saved too. No screen and no pop-up: a failed try stays on the
+ * pad as 'Saves by itself' and goes again. Only the diary: notes to a show still need his tap on Send. */
+const Auto = (() => {
+  let busy = null, again = false; const fail = new Map(); // id -> { n, at }: a page that will not save is tried less and less often, at least every 30 min
+  const need = (m) => !!m && ((m.inkCount && !inkSent(m)) || (!!m.redo && !!m.inkCount));
+  async function build(it, toEp) {
+    const meta = (await DB.get('meta', it.id)) || {}, inkAt = meta.inkAt || new Date().toISOString(); // read before the ink: a stroke made meanwhile counts as new
+    const ink = normInk(await DB.get('ink', it.id)), rec = await DB.get('files', it.id);
+    if (!rec || !countInk(ink)) return null;
+    const doc = await pdfjs.getDocument({ data: rec.bytes.slice(0), ...PDF_OPTS }).promise;
+    try {
+      const pages = [];
+      for (let i = 1; i <= doc.numPages; i++) { const p = await doc.getPage(i), vp = p.getViewport({ scale: 1 }); pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, label: String(i) }); }
+      const src = { bytes: rec.bytes, pages, ink }, bytes = await flatten(src);
+      const job = { id: it.id, name: it.name, bytes, at: new Date().toISOString(), inkAt, redo: meta.redo };
+      job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: !!toEp, toDaily: !!it.toDaily, auto: true };
+      job.text = (await paperText(it, bytes, false, src)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: ' + (toEp ? 'also in EP' : 'personal'));
+      return job;
+    } finally { doc.destroy(); }
+  }
+  async function one(it) {
+    const m = (await DB.get('meta', it.id)) || {}, q = await DB.get('outbox', it.id); // built already and only waiting for the wifi: send that one
+    const job = q && q.inkAt === m.inkAt && q.redo === m.redo ? q : await build(it); if (!job) return false;
+    if (!findItem(it.id)) return false; // deleted meanwhile
+    await DB.put('outbox', job.id, job); await sendJob(job); return true;
+  }
+  const label = () => { const b = $('send'); if (V.open && V.item?.diary) b.textContent = busy === V.item.id ? 'Saving' : 'Save'; };
+  async function run() {
+    if (sending || !navigator.onLine) return; if (busy) { again = true; return; }
+    busy = '-';
+    try {
+      do {
+        again = false;
+        for (const it of [...H.diary, ...H.diaryRemote]) {
+          if (V.open && V.item?.id === it.id && !document.hidden && $('idle').hidden) continue; // he is writing on it
+          if (!need(await DB.get('meta', it.id))) continue;
+          const f = fail.get(it.id); if (f && Date.now() - f.at < Math.min(30, 2 ** f.n) * 60000) continue;
+          busy = it.id; label();
+          try { await one(it); fail.delete(it.id); } catch (e) { fail.set(it.id, { n: (f?.n || 0) + 1, at: Date.now() }); console.warn('auto save', it.name, e); if (e instanceof NeedSignIn || e instanceof TypeError || !navigator.onLine) return; }
+        }
+      } while (again);
+    } finally { busy = null; label(); if (!V.open) { renderList(); applyUpdate(); } }
+  }
+  /** his own tap on Save: this page, now */
+  async function now(it) {
+    while (busy) await sleep(100);
+    busy = it.id; label();
+    try { await one(it); } finally { busy = null; label(); }
+  }
+  setInterval(() => { if (!V.open || !$('idle').hidden) run(); }, 60 * 1000);
+  addEventListener('online', () => { if (!V.open) run(); });
+  return { run, now, need, busy: () => !!busy };
+})();
 let flushing = false;
 async function flushOutbox() {
   if (flushing || sending || !navigator.onLine) return; flushing = true;
   try {
     for (const id of await DB.keys('outbox')) {
       const job = await DB.get('outbox', id); if (!job) continue;
-      try { await sendJob(job); toast('Sent ' + job.name); } catch (e) { break; }
+      try { await sendJob(job); if (!job.diary?.auto) toast('Sent ' + job.name); } catch (e) { break; }
     }
     if (!V.open) renderList();
   } finally { flushing = false; }
@@ -1918,12 +1990,12 @@ function strokeOps(L, st, P, hlName) {
 }
 /** a full page is far more than 100,000 drawing commands: handed over in one call it ends in "Maximum call stack size exceeded" (1 Jan 2027, Save never worked on a long page) */
 function pushOps(page, ops) { for (let i = 0; i < ops.length; i += 4000) page.pushOperators(...ops.slice(i, i + 4000)); }
-async function flatten() {
+async function flatten(V = viewState) { // V = the open page, or a page built from what the pad keeps (auto save)
   const L = await import('./vendor/pdf-lib.esm.min.js');
   let pdf;
   try { pdf = await L.PDFDocument.load(V.bytes.slice(0), { ignoreEncryption: true, updateMetadata: false }); }
-  catch (e) { console.warn('pdf-lib could not read the file, sending pictures of the marked pages', e); return flattenLocked(L, 'The original PDF could not be edited'); }
-  if (pdf.isEncrypted) return flattenLocked(L, 'The original PDF is password-locked'); // password-locked PDFs cannot take new drawing commands: send pictures of the marked pages
+  catch (e) { console.warn('pdf-lib could not read the file, sending pictures of the marked pages', e); return flattenLocked(L, 'The original PDF could not be edited', V); }
+  if (pdf.isEncrypted) return flattenLocked(L, 'The original PDF is password-locked', V); // password-locked PDFs cannot take new drawing commands: send pictures of the marked pages
   const pages = pdf.getPages();
   const font = await pdf.embedFont(L.StandardFonts.Helvetica), bold = await pdf.embedFont(L.StandardFonts.HelveticaBold);
   const gs = pdf.context.register(pdf.context.obj({ Type: 'ExtGState', CA: HL_ALPHA, ca: HL_ALPHA, BM: 'Multiply' }));
@@ -1934,7 +2006,8 @@ async function flatten() {
     if (!strokes.length && !note) continue;
     const P = (x, y) => pg.vp.convertToPdfPoint(x, y);
     let hlName = null; const ops = [];
-    for (const st of strokes) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); for (const o of strokeOps(L, st, P, hlName)) ops.push(o); }
+    let t = performance.now(); // gives the pen a turn in between
+    for (const st of strokes) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); for (const o of strokeOps(L, st, P, hlName)) ops.push(o); if (performance.now() - t > 30) { await sleep(0); t = performance.now(); } }
     pushOps(page, ops);
     if (note) {
       noteList.push({ label: pg.label, text: note });
@@ -1950,13 +2023,13 @@ async function flatten() {
   if (noteList.length) addNotesPage(pdf, L, font, bold, noteList);
   return await pdf.save({ useObjectStreams: false });
 }
-async function flattenLocked(L, why) {
+async function flattenLocked(L, why, V = viewState) {
   const pdf = await L.PDFDocument.create();
   const font = await pdf.embedFont(L.StandardFonts.Helvetica), bold = await pdf.embedFont(L.StandardFonts.HelveticaBold);
   const gs = pdf.context.register(pdf.context.obj({ Type: 'ExtGState', CA: HL_ALPHA, ca: HL_ALPHA, BM: 'Multiply' }));
   const noteList = [], marked = [];
   for (const pg of V.pages) {
-    if (!hasInk(pg.i)) continue;
+    if (!V.ink.pages[pg.i]?.length && !V.ink.notes[pg.i]) continue;
     marked.push(pg.label);
     const k = Math.min(150 / 72, 3200 / Math.max(pg.w, pg.h)), vp = pg.p.getViewport({ scale: k });
     const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
@@ -2074,7 +2147,7 @@ function mirrorText(item, heading) {
   out.push(...toLatin(typed).replace(/☐/g, '[ ]').replace(/☑/g, '[x]').replace(/•/g, '-').split('\n').filter((l) => l.trim()));
   return out.join('\n') + '\n';
 }
-async function paperText(item, flatBytes, back = false) { // back = written in XPPen Notes: read every page
+async function paperText(item, flatBytes, back = false, V = viewState) { // back = written in XPPen Notes: read every page
   const d = new Date(item.modified), ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const out = [`heading: ${item.heading || ''}`, `show: ${item.show}`, `date: ${ymd}`, ''];
   // typed lines: tick boxes as '[ ]' / '[x]' - EP turns ONLY '[x]' lines into a to-do, everything else stays note text
@@ -2107,7 +2180,7 @@ const Idle = (() => {
   setInterval(() => { if (!on && Date.now() - lastInput > IDLE_MS && !busy() && !document.hidden) show(); }, 15000);
   addEventListener('pagehide', () => { if (V.open && V.inkReady) { commitNeat(); try { localStorage.setItem('tr.inkbak', JSON.stringify({ id: V.item.id, n: inkCount(), at: new Date().toISOString(), ink: V.ink })); } catch {} saveInkNow().catch(() => {}); } });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { hiddenAt = Date.now(); if (V.open) { commitNeat(); saveInkNow(); } return; }
+    if (document.hidden) { hiddenAt = Date.now(); if (V.open) { commitNeat(); saveInkNow().then(Auto.run).catch(() => {}); } return; }
     const was = pairInfo()?.rt; if (was && was !== Drive.pairSeen) { Drive.pairSeen = was; }
     if (hiddenAt && Date.now() - hiddenAt > 60000) show(); // back on after the screen was off or he was in another app
   });
@@ -2189,7 +2262,7 @@ const Idle = (() => {
   }
   async function show() {
     if (on) return; on = true;
-    if (V.open) { commitNeat(); saveInkNow(); }
+    if (V.open) { commitNeat(); saveInkNow().then(Auto.run).catch(() => {}); } else Auto.run();
     hidePops(); $('idle').hidden = false; render(); pull();
     clearInterval(refreshT); refreshT = setInterval(pull, REFRESH_MS);
     clearInterval(clockT); clockT = setInterval(clock, 20000);
@@ -2452,7 +2525,7 @@ const Diary = (() => {
   /** Save: the page + its text into 3 DIARY; the older save of the same entry moves to 3 DIARY/z_old (never deleted) */
   async function save(job, F) {
     const D = job.diary, dir = await Drive.diaryFolder();
-    const props = { kind: 'diary', diaryId: D.diaryId, show: D.show.slice(0, 90), topic: D.topic, heading: D.heading.slice(0, 90), daily: D.toDaily ? '1' : '0' }; // daily 1 = EP-Runners padDiaryDaily puts it in his Daily
+    const props = { kind: 'diary', diaryId: D.diaryId, show: D.show.slice(0, 90), topic: D.topic, heading: D.heading.slice(0, 90), daily: D.toDaily ? '1' : '0', ...(D.auto ? { auto: '1' } : {}) }; // daily 1 = EP-Runners padDiaryDaily puts it in his Daily
     const a = await Drive.upload(job.name, job.bytes, dir, props);
     const b = await Drive.upload(job.name.replace(/\.pdf$/i, '') + '.txt', new TextEncoder().encode(job.text || ''), dir, props, 'text/plain');
     const T = await texts(); T[D.diaryId] = { id: b.id, text: job.text || '' }; await DB.put('kv', 'diarytxt', T);
@@ -2510,11 +2583,11 @@ const Diary = (() => {
       if (it.topic) chips.push(`<span class="chip">${esc(it.topic)}</span>`);
       if (it.toDaily) chips.push('<span class="chip sent">Daily</span>');
       if (outbox.has(it.id)) chips.push('<span class="chip wait">Waiting to save</span>');
-      else if (m.inkCount && !inkSent(m)) chips.push('<span class="chip unsent">Not saved</span>');
+      else if (m.inkCount && !inkSent(m)) chips.push('<span class="chip wait">Saves by itself</span>');
       html += `<button class="item" data-id="${esc(it.id)}" type="button"><span class="pdf paper ${m.inkCount ? 'has-ink' : ''}"></span><span class="main"><div class="name">${esc(it.heading || 'Diary')}</div>
         <div class="meta">${esc(fmtDate(it.modified))}</div>${txt ? `<div class="snip">${esc(txt.slice(0, 160))}</div>` : ''}<div class="chips">${chips.join('')}</div></span></button>`;
     }
-    html += `<div class="idle-upd calupd">Only you see your diary. It goes to your Daily or to EP only when you tap that button as you save. Older than 14 days and not about a live show = Archive.${err ? ' · ' + esc(err) : ''}</div>`;
+    html += `<div class="idle-upd calupd">Only you see your diary. It saves by itself. It goes to your Daily or to EP only when you tap that button on the page. Older than 14 days and not about a live show = Archive.${err ? ' · ' + esc(err) : ''}</div>`;
     box.innerHTML = html;
   }
   function openSheet() {
@@ -2552,6 +2625,7 @@ const Diary = (() => {
   if (cached || H.paper.length) { H.items = withPaper(cached?.items || []); await renderList(); }
   else $('list').innerHTML = '<div class="empty">Loading the review list.</div>';
   refresh();
+  setTimeout(() => { if (!V.open) Auto.run(); }, 4000); // a page left unsaved last time
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
     // a new version reaches an app that stays open: it is applied on the file list only, never inside a drawing or a send
