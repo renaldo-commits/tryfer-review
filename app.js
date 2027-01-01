@@ -1916,6 +1916,8 @@ function strokeOps(L, st, P, hlName) {
   ops.push(L.popGraphicsState());
   return ops;
 }
+/** a full page is far more than 100,000 drawing commands: handed over in one call it ends in "Maximum call stack size exceeded" (1 Jan 2027, Save never worked on a long page) */
+function pushOps(page, ops) { for (let i = 0; i < ops.length; i += 4000) page.pushOperators(...ops.slice(i, i + 4000)); }
 async function flatten() {
   const L = await import('./vendor/pdf-lib.esm.min.js');
   let pdf;
@@ -1932,8 +1934,8 @@ async function flatten() {
     if (!strokes.length && !note) continue;
     const P = (x, y) => pg.vp.convertToPdfPoint(x, y);
     let hlName = null; const ops = [];
-    for (const st of strokes) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); ops.push(...strokeOps(L, st, P, hlName)); }
-    if (ops.length) page.pushOperators(...ops);
+    for (const st of strokes) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); for (const o of strokeOps(L, st, P, hlName)) ops.push(o); }
+    pushOps(page, ops);
     if (note) {
       noteList.push({ label: pg.label, text: note });
       const tag = `NOTE ${noteList.length} - see last page`, size = Math.max(9, pg.w / 70);
@@ -1964,8 +1966,8 @@ async function flattenLocked(L, why) {
     const page = pdf.addPage([pg.w, pg.h]);
     page.drawImage(await pdf.embedJpg(jpg), { x: 0, y: 0, width: pg.w, height: pg.h });
     const P = (x, y) => [x, pg.h - y]; let hlName = null; const ops = [];
-    for (const st of V.ink.pages[pg.i] || []) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); ops.push(...strokeOps(L, st, P, hlName)); }
-    if (ops.length) page.pushOperators(...ops);
+    for (const st of V.ink.pages[pg.i] || []) { if (st.t === 'hl') hlName ||= page.node.newExtGState('TRhl', gs); for (const o of strokeOps(L, st, P, hlName)) ops.push(o); }
+    pushOps(page, ops);
     if (V.ink.notes[pg.i]) noteList.push({ label: pg.label, text: V.ink.notes[pg.i] });
   }
   noteList.unshift({ label: '-', text: why + ', so this copy holds only the marked pages: ' + marked.join(', ') + '.' });
