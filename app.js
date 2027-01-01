@@ -1885,8 +1885,14 @@ $('send-go').onclick = async () => {
 };
 let uploading = Promise.resolve();
 function sendJob(job) { const run = uploading.then(() => sendJobNow(job)); uploading = run.catch(() => {}); return run; }
+const isDeleted = async (id) => ((await DB.get('kv', 'tomb')) || []).includes(id);
 async function sendJobNow(job) {
   const cur = await DB.get('outbox', job.id); if (!cur || cur.at !== job.at) return; // already sent, or replaced by a newer send
+  if (job.diary) {
+    if (await isDeleted(job.diary.diaryId)) { await DB.del('outbox', job.id); return; }
+    const it = findItem(job.id); // it may have waited for the wifi: the Daily switch as it stands now decides
+    if (it) { job.diary.toDaily = !!it.toDaily; job.redo = ((await DB.get('meta', job.id)) || {}).redo; }
+  }
   const F = await Drive.folders();
   if (job.diary) await Diary.save(job, F);
   else if (job.paper) {
@@ -1897,6 +1903,7 @@ async function sendJobNow(job) {
     if (!job.name.startsWith('NOTES - ')) try { await fileToShowFolder(job); } catch (e) { console.warn('show folder copy', e); } // a copy in the show's own Drive folder
   } else await Drive.upload(job.name, job.bytes, F.back, { reviewOf: job.id });
   await DB.delIf('outbox', job.id, (j) => j.at === job.at);
+  if (job.diary && await isDeleted(job.diary.diaryId)) { const T = (await DB.get('kv', 'diarytxt')) || {}; delete T[job.diary.diaryId]; await DB.put('kv', 'diarytxt', T); return; } // deleted while it was going out: flushDeletes moves the copy
   const meta = (await DB.get('meta', job.id)) || {}, still = job.marked && meta.inkCount && !inkSent(meta); // marks made on the page here are not in a copy that came back from XPPen Notes
   meta.sentDone = new Date().toISOString(); meta.sentAt = meta.sentDone;
   if (still) meta.sentInkAt = meta.sentInkAt || '0'; // so they stay 'not sent'
@@ -1919,7 +1926,7 @@ const Auto = (() => {
     try {
       const pages = [];
       for (let i = 1; i <= doc.numPages; i++) { const p = await doc.getPage(i), vp = p.getViewport({ scale: 1 }); pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, label: String(i) }); }
-      const src = { bytes: rec.bytes, pages, ink }, bytes = await flatten(src);
+      const src = { item: it, bytes: rec.bytes, pages, ink }, bytes = await flatten(src);
       const job = { id: it.id, name: it.name, bytes, at: new Date().toISOString(), inkAt, redo: meta.redo };
       job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: !!toEp, toDaily: !!it.toDaily, auto: true };
       job.text = (await paperText(it, bytes, false, src)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: ' + (toEp ? 'also in EP' : 'personal'));
@@ -1927,8 +1934,9 @@ const Auto = (() => {
     } finally { doc.destroy(); }
   }
   async function one(it) {
+    await uploading;
     const m = (await DB.get('meta', it.id)) || {}, q = await DB.get('outbox', it.id); // built already and only waiting for the wifi: send that one
-    const job = q && q.inkAt === m.inkAt && q.redo === m.redo ? q : await build(it); if (!job) return false;
+    const job = q && q.inkAt === m.inkAt && q.redo === m.redo ? q : await build(it, q?.diary?.toEp); if (!job) return false;
     if (!findItem(it.id)) return false; // deleted meanwhile
     await DB.put('outbox', job.id, job); await sendJob(job); return true;
   }
@@ -2020,7 +2028,7 @@ async function flatten(V = viewState) { // V = the open page, or a page built fr
       page.drawText(tag, { x: t[0], y: t[1], size, font: bold, color: L.rgb(1, 1, 1), rotate: L.degrees(rot) });
     }
   }
-  if (noteList.length) addNotesPage(pdf, L, font, bold, noteList);
+  if (noteList.length) addNotesPage(pdf, L, font, bold, noteList, V.item.name);
   return await pdf.save({ useObjectStreams: false });
 }
 async function flattenLocked(L, why, V = viewState) {
@@ -2044,7 +2052,7 @@ async function flattenLocked(L, why, V = viewState) {
     if (V.ink.notes[pg.i]) noteList.push({ label: pg.label, text: V.ink.notes[pg.i] });
   }
   noteList.unshift({ label: '-', text: why + ', so this copy holds only the marked pages: ' + marked.join(', ') + '.' });
-  addNotesPage(pdf, L, font, bold, noteList);
+  addNotesPage(pdf, L, font, bold, noteList, V.item.name);
   return await pdf.save({ useObjectStreams: false });
 }
 // Handwriting / OCR can hand back lookalike letters from other alphabets (Greek "ΟΚ", Cyrillic "ОК"),
@@ -2060,7 +2068,7 @@ const toLatin = (s) => [...String(s).normalize('NFKC').replace(/[​-‏⁠﻿]/
   const base = ch.normalize('NFKD').replace(/[̀-ͯ]/g, ''); return base && [...base].every((c) => c.codePointAt(0) <= 0x7E) ? base : ch;
 }).join('');
 const winAnsi = (s) => toLatin(s).replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/☐/g, '[ ]').replace(/☑/g, '[x]').replace(/[^\x20-\x7E\xA0-\xFF\u2022\n]/g, '?');
-function addNotesPage(pdf, L, font, bold, notes) {
+function addNotesPage(pdf, L, font, bold, notes, name) {
   const W = 595, H = 842, m = 48; let page = pdf.addPage([W, H]); let y = H - m;
   const line = (txt, f, size, color) => {
     if (y < m + size) { page = pdf.addPage([W, H]); y = H - m; }
@@ -2068,7 +2076,7 @@ function addNotesPage(pdf, L, font, bold, notes) {
   };
   page.drawRectangle({ x: 0, y: H - 6, width: W, height: 6, color: L.rgb(0.29, 0.48, 0.55) });
   line('NOTES', bold, 22, L.rgb(0.06, 0.1, 0.14));
-  line(winAnsi(V.item.name), font, 11, L.rgb(0.35, 0.37, 0.4));
+  line(winAnsi(name), font, 11, L.rgb(0.35, 0.37, 0.4));
   y -= 10;
   let n = 0;
   notes.forEach((nt) => {
@@ -2478,6 +2486,7 @@ let deleting = false;
 async function flushDeletes() { // move the Drive copies of deleted pages into Deleted folders
   if (deleting || !navigator.onLine) return; deleting = true;
   try {
+    await uploading; // a page still going out must be in Drive before its copies are moved
     for (;;) {
       const q = (await DB.get('kv', 'deletes')) || []; if (!q.length) break;
       const d = q[0], F = await Drive.folders();
