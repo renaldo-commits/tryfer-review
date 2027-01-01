@@ -1918,7 +1918,7 @@ async function sendJobNow(job) {
 const Auto = (() => {
   let busy = null, again = false; const fail = new Map(); // id -> { n, at }: a page that will not save is tried less and less often, at least every 30 min
   const need = (m) => !!m && ((m.inkCount && !inkSent(m)) || (!!m.redo && !!m.inkCount));
-  async function build(it, toEp) {
+  async function build(it) { // never to EP: that needs his tap
     const meta = (await DB.get('meta', it.id)) || {}, inkAt = meta.inkAt || new Date().toISOString(); // read before the ink: a stroke made meanwhile counts as new
     const ink = normInk(await DB.get('ink', it.id)), rec = await DB.get('files', it.id);
     if (!rec || !countInk(ink)) return null;
@@ -1928,15 +1928,19 @@ const Auto = (() => {
       for (let i = 1; i <= doc.numPages; i++) { const p = await doc.getPage(i), vp = p.getViewport({ scale: 1 }); pages.push({ i: i - 1, p, vp, w: vp.width, h: vp.height, label: String(i) }); }
       const src = { item: it, bytes: rec.bytes, pages, ink }, bytes = await flatten(src);
       const job = { id: it.id, name: it.name, bytes, at: new Date().toISOString(), inkAt, redo: meta.redo };
-      job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: !!toEp, toDaily: !!it.toDaily, auto: true };
-      job.text = (await paperText(it, bytes, false, src)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: ' + (toEp ? 'also in EP' : 'personal'));
+      job.diary = { diaryId: it.diaryId || it.id, show: it.show || 'Personal', topic: it.topic || '', heading: it.heading || '', toEp: false, toDaily: !!it.toDaily, auto: true };
+      job.text = (await paperText(it, bytes, false, src)).replace(/^date: .*$/m, (m) => m + '\nkind: ' + (it.topic || '') + '\ndiary: ' + 'personal');
       return job;
     } finally { doc.destroy(); }
   }
   async function one(it) {
     await uploading;
-    const m = (await DB.get('meta', it.id)) || {}, q = await DB.get('outbox', it.id); // built already and only waiting for the wifi: send that one
-    const job = q && q.inkAt === m.inkAt && q.redo === m.redo ? q : await build(it, q?.diary?.toEp); if (!job) return false;
+    let q = await DB.get('outbox', it.id); // built already and only waiting for the wifi
+    if (q?.diary?.toEp) { // his EP tap was for that copy only: it goes as it was, and what he wrote after it goes to his diary alone
+      await sendJob(q); q = null; if (!need(await DB.get('meta', it.id))) return true;
+    }
+    const m = (await DB.get('meta', it.id)) || {};
+    const job = q && q.inkAt === m.inkAt && q.redo === m.redo ? q : await build(it); if (!job) return false;
     if (!findItem(it.id)) return false; // deleted meanwhile
     await DB.put('outbox', job.id, job); await sendJob(job); return true;
   }
