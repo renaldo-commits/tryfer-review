@@ -65,7 +65,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .item:active{background:var(--panel)}
 .item .pdf{width:44px;height:56px;flex:none;border:1.5px solid var(--pale);position:relative;background:var(--panel)}
 .item .pdf::after{content:"PDF";position:absolute;left:0;right:0;bottom:4px;text-align:center;font-family:"Barlow Condensed",sans-serif;font-weight:600;font-size:12px;letter-spacing:.08em;color:var(--pale)}
-.item .pdf.has-ink{border-color:var(--red)}
+.item .pdf.has-ink{border-color:var(--teal-hi)} /* written on = brand blue; red is only for 'not saved / not sent' */
 .item .main{flex:1;min-width:0}
 .item .name{font-weight:600;font-size:20px;line-height:1.2;word-break:break-word}
 .item .meta{margin-top:4px;font-size:15px;color:var(--grey)}
