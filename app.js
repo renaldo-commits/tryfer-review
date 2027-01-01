@@ -220,9 +220,9 @@ const Drive = {
     const cals = (list.items || []).filter((c) => c.primary || c.selected);
     const out = [];
     for (const c of cals) {
-      const u = CAL + '/calendars/' + encodeURIComponent(c.id) + '/events?singleEvents=true&orderBy=startTime&maxResults=150&timeMin=' + encodeURIComponent(t0.toISOString()) + '&timeMax=' + encodeURIComponent(t1.toISOString()) + '&fields=items(id,summary,start,end,location,status)';
+      const u = CAL + '/calendars/' + encodeURIComponent(c.id) + '/events?singleEvents=true&orderBy=startTime&maxResults=150&timeMin=' + encodeURIComponent(t0.toISOString()) + '&timeMax=' + encodeURIComponent(t1.toISOString()) + '&fields=items(id,summary,start,end,location,status,extendedProperties/private)';
       const j = await (await this.fetch(u)).json();
-      for (const e of j.items || []) if (e.status !== 'cancelled') out.push({ title: e.summary || '(no title)', start: e.start?.dateTime || e.start?.date, end: e.end?.dateTime || e.end?.date, allDay: !e.start?.dateTime, where: e.location || '', cal: c.primary ? '' : c.summary });
+      for (const e of j.items || []) if (e.status !== 'cancelled') out.push({ title: e.summary || '(no title)', start: e.start?.dateTime || e.start?.date, end: e.end?.dateTime || e.end?.date, allDay: !e.start?.dateTime, where: e.location || '', cal: c.primary ? '' : c.summary, ...(e.extendedProperties?.private?.tryfer === 'daily' && (e.extendedProperties.private.own === '1' || e.extendedProperties.private.pad === '1') ? { own: e.id } : {}) });
     }
     out.sort((a, b) => (a.start || '').localeCompare(b.start || ''));
     return out;
@@ -2184,6 +2184,37 @@ async function paperText(item, flatBytes, back = false, V = viewState) { // back
 }
 
 /* ---------------------------------------------------------------- idle: the desk calendar */
+/* ticks on the idle screen: kept on the pad first, sent as a small file, the server marks the line done in Tryfer Daily */
+const Ticks = (() => {
+  const HOLD = 5000, norm = (s) => String(s || '').replace(/^[^\p{L}\p{N}]+/u, '').trim().toLowerCase(), key = (title, date) => norm(title) + '|' + date;
+  let timer = 0, sendingT = false, chain = Promise.resolve();
+  const all = async () => (await DB.get('kv', 'ticks')) || [];
+  const edit = (fn) => (chain = chain.then(async () => DB.put('kv', 'ticks', fn(await all()))).catch((e) => console.warn('ticks', e)));
+  /** (event id, title, date) -> what he last did with that line on this pad */
+  async function state() {
+    const m = new Map(); for (const o of await all()) m.set(key(o.title, o.date), o);
+    return (ev, title, date) => { const o = m.get(key(title, date)); return o?.done ? { done: true, fresh: Date.now() - o.ts < HOLD } : {}; };
+  }
+  async function toggle(ev, title, date) {
+    const now = !!(await state())(ev, title, date).done, ts = Date.now();
+    await edit((l) => [...l.filter((o) => ts - o.ts < 3 * 864e5), { opId: 't' + ts + '-' + Math.random().toString(36).slice(2, 7), ev, title, date, done: !now, ts }]);
+    Idle.render(); clearTimeout(timer); timer = setTimeout(() => { flush(); if (Idle.on) Idle.render(); }, HOLD + 200);
+  }
+  /** everything not sent yet goes up in one file; a tick he takes back within 5 s never leaves the pad */
+  async function flush() {
+    if (sendingT || !navigator.onLine) return; sendingT = true;
+    try {
+      const ready = (await all()).filter((o) => !o.sent && Date.now() - o.ts >= HOLD); if (!ready.length) return;
+      const last = new Map(); for (const o of ready) last.set(key(o.title, o.date), o);
+      const before = new Map(); for (const o of await all()) if (o.sent) before.set(key(o.title, o.date), o.done);
+      const ops = [...last.values()].filter((o) => o.done !== (before.get(key(o.title, o.date)) || false)).map(({ sent, ...o }) => o);
+      if (ops.length) { await Drive.ensure(); const F = await Drive.folders(); await Drive.upload('ticks-' + Date.now() + '.json', new TextEncoder().encode(JSON.stringify({ ops })), await Drive.subfolder('_ticks', F.root), { kind: 'ticks' }, 'application/json'); }
+      const ids = new Set(ready.map((o) => o.opId)); await edit((l) => l.map((o) => (ids.has(o.opId) ? { ...o, sent: true } : o)));
+    } catch (e) { console.warn('ticks not sent, tried again with the next refresh', e); } finally { sendingT = false; }
+  }
+  addEventListener('online', flush);
+  return { state, toggle, flush };
+})();
 const Idle = (() => {
   const IDLE_MS = (CONFIG.idleMinutes || 4) * 60 * 1000, REFRESH_MS = 5 * 60 * 1000, DAYS = 5;
   let lastInput = Date.now(), hiddenAt = 0, on = false, refreshT = 0, clockT = 0, wake = null;
@@ -2196,7 +2227,11 @@ const Idle = (() => {
     const was = pairInfo()?.rt; if (was && was !== Drive.pairSeen) { Drive.pairSeen = was; }
     if (hiddenAt && Date.now() - hiddenAt > 60000) show(); // back on after the screen was off or he was in another app
   });
-  $('idle').addEventListener('click', (e) => { if (e.target.closest('#idle-connect')) { connectGoogle(); return; } hide(); });
+  $('idle').addEventListener('click', (e) => {
+    if (e.target.closest('#idle-connect')) { connectGoogle(); return; }
+    const t = e.target.closest('.tick'); if (t) { Ticks.toggle(t.dataset.ev, t.dataset.title, t.dataset.date); return; } // a tick never closes the screen
+    hide();
+  });
 
   const tfmt = (d) => d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   const dayKey = (d) => d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
@@ -2209,7 +2244,11 @@ const Idle = (() => {
   function evRow(e, big) {
     const s = evDate(e.start), en = evDate(e.end), now = new Date();
     const past = !e.allDay && en < now, live = !e.allDay && s <= now && en > now;
-    const when = e.allDay ? 'All day' : tfmt(s) + (big ? '–' + tfmt(en) : '');
+    const when = e.allDay ? (e.own ? 'Any time' : 'All day') : tfmt(s) + (big ? '–' + tfmt(en) : '');
+    if (big && e.own) { // his own line: a box to tick. Past and not ticked stays bright, it is still to do
+      const name = e.title.replace(/^[^\p{L}\p{N}]+/u, '');
+      return `<button type="button" class="ev tick ${e.done ? 'done' : ''} ${live && !e.done ? 'now' : ''}" role="checkbox" aria-checked="${!!e.done}" data-ev="${esc(e.own)}" data-title="${esc(name)}" data-date="${esc(e.day)}"><span class="box"></span><span class="ev-t">${esc(when)}</span><span class="ev-x"><b>${esc(name)}</b></span></button>`;
+    }
     return `<div class="ev ${past ? 'past' : ''} ${live ? 'now' : ''}"><span class="ev-t">${esc(when)}</span><span class="ev-x"><b>${esc(e.title)}</b>${e.where && big ? `<i>${esc(e.where)}</i>` : ''}</span></div>`;
   }
   async function render() {
@@ -2224,7 +2263,10 @@ const Idle = (() => {
           const k = dayKey(d); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(e); if (e.allDay === false) break;
         }
       }
-      const todays = byDay.get(today) || [];
+      const iso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), T = await Ticks.state();
+      // whole-day events, then the day by time, then his lines without a time, then what he ticked
+      const rank = (e) => (e.done && !e.fresh ? 3 : e.own && e.allDay ? 2 : e.allDay ? 0 : 1);
+      const todays = (byDay.get(today) || []).map((e) => (e.own ? { ...e, day: iso, ...T(e.own, e.title, iso) } : e)).map((e, i) => [rank(e), i, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
       calHtml += `<section class="today"><h2>Today</h2>${todays.length ? todays.map((e) => evRow(e, true)).join('') : '<div class="ev none">Nothing in the calendar today.</div>'}</section>`;
       let next = '';
       for (let k = 1; k < DAYS; k++) {
@@ -2259,7 +2301,9 @@ const Idle = (() => {
       <div class="stat"><span class="n">${fixed}</span><span class="l">fixed</span></div>
       <div class="shows">${[...shows.entries()].map(([s, n]) => `<span>${esc(s)} <b>${n}</b></span>`).join('')}</div>
       ${alerts.map((a) => `<div class="alert">${esc(a)}</div>`).join('')}`;
+    const at = $('idle-cal').querySelector('.today')?.scrollTop || 0;
     $('idle-cal').innerHTML = calHtml;
+    const list = $('idle-cal').querySelector('.today'); if (list) list.scrollTop = at;
   }
   async function pull() {
     try { if (navigator.onLine) { await Drive.ensure(); const drive = await Drive.listReview(); H.items = withPaper(drive); await DB.put('kv', 'list', { items: drive, at: new Date().toISOString() }); flushOutbox(); } } catch {}
@@ -2270,7 +2314,7 @@ const Idle = (() => {
       if (e instanceof NeedCalendar || e instanceof NeedSignIn) { if (!old.events) await DB.put('kv', 'cal', { why: e.message }); }
       else await DB.put('kv', 'cal', { ...old, err: 'not refreshed - ' + (navigator.onLine ? 'Google did not answer' : 'offline') });
     }
-    if (on) render();
+    Ticks.flush(); if (on) render();
   }
   async function show() {
     if (on) return; on = true;
@@ -2288,7 +2332,7 @@ const Idle = (() => {
     if (!V.open) renderList();
   }
   if (/[?&#]idle/.test(location.href)) { history.replaceState(null, "", location.pathname); setTimeout(show, 400); } // opened by the pad idle watcher: go straight to the calendar
-  return { show, hide, get on() { return on; } };
+  return { show, hide, render, get on() { return on; } };
 })();
 
 

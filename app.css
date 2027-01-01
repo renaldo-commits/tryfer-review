@@ -226,6 +226,17 @@ textarea:focus{outline:2px solid var(--teal-hi);outline-offset:-2px}
 .ev-x i{display:block;font-style:normal;font-size:18px;color:var(--grey);margin-top:2px}
 .ev.past{opacity:.45}
 .ev.now{background:var(--panel-2);box-shadow:inset 4px 0 0 var(--teal-hi);padding-left:12px}
+/* his own lines: the whole row ticks, so a near miss never closes the screen */
+.idle-cal .today{flex:1;min-height:180px;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y}
+.idle-cal .next,.idle-cal .idle-upd{flex:none}
+.today .ev.tick{width:100%;align-items:center;min-height:64px;background:none;border:0;border-top:1px solid var(--line);color:inherit;font-family:inherit;text-align:left;cursor:pointer}
+.tick .box{flex:none;width:38px;height:38px;border:3px solid var(--teal-hi);border-radius:6px;position:relative}
+.tick.done .box{background:var(--teal-hi)}
+.tick.done .box::after{content:"";position:absolute;left:10px;top:2px;width:9px;height:20px;border:solid var(--ink);border-width:0 5px 5px 0;transform:rotate(42deg)}
+.tick.done .ev-t,.tick.done .ev-x{opacity:.5}
+.tick.done .ev-x{text-decoration:line-through}
+.today .ev:not(.tick):not(.none){padding-left:54px}
+.today .ev.now:not(.tick){padding-left:54px}
 .ev.none{color:var(--grey);font-size:22px}
 .next{display:grid;grid-template-columns:repeat(2,1fr);gap:14px 22px}
 .day h3{margin:0 0 4px;font-family:"Barlow Condensed",sans-serif;font-weight:700;font-size:20px;letter-spacing:.1em;text-transform:uppercase;color:var(--off);border-bottom:2px solid var(--teal)}
